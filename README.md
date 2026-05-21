@@ -1,5 +1,7 @@
 # ML-Assisted Cas12a Colorimetric Strip Analysis
 
+Repository: `Malraria_Diagnosis_ML`
+
 This Streamlit app analyzes colorimetric microtube-strip images from a Cas12a hydrogel/dye-release assay. It is a reproducible image-processing and feature-based ML workflow, not a CNN or deep-learning workflow.
 
 ## What This App Does

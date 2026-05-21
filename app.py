@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 import os
+import json
 import urllib.error
 import urllib.request
 import webbrowser
@@ -15,8 +16,44 @@ ROOT = Path(__file__).resolve().parent
 STREAMLIT_APP = ROOT / "streamlit_app.py"
 STREAMLIT_URL = "http://localhost:8501"
 HEALTH_URL = f"{STREAMLIT_URL}/_stcore/health"
+CONFIG_PATH = ROOT / "config.json"
+WINDOWS_VENV_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
+POSIX_VENV_PYTHON = ROOT / ".venv" / "bin" / "python"
 
 streamlit_process: subprocess.Popen | None = None
+streamlit_stdout = None
+streamlit_stderr = None
+
+
+def project_data_root() -> Path:
+    if CONFIG_PATH.exists():
+        try:
+            configured = json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("PROJECT_DATA_PATH", "")
+        except json.JSONDecodeError:
+            configured = ""
+        if configured:
+            path = Path(configured)
+            return path if path.is_absolute() else ROOT / path
+    return ROOT / "project_data"
+
+
+def report_dir() -> Path:
+    path = project_data_root() / "outputs" / "reports"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def launcher_python() -> Path:
+    if WINDOWS_VENV_PYTHON.exists():
+        return WINDOWS_VENV_PYTHON
+    if POSIX_VENV_PYTHON.exists():
+        return POSIX_VENV_PYTHON
+    return Path(sys.executable)
+
+
+def streamlit_log_paths() -> tuple[Path, Path]:
+    logs = report_dir()
+    return logs / "launcher_streamlit_stdout.log", logs / "launcher_streamlit_stderr.log"
 
 
 def server_responding(timeout: float = 0.7) -> bool:
@@ -39,7 +76,7 @@ def app_running() -> bool:
 
 def streamlit_command() -> list[str]:
     return [
-        sys.executable,
+        str(launcher_python()),
         "-m",
         "streamlit",
         "run",
@@ -58,6 +95,27 @@ def browser_url() -> str:
     if page:
         return f"{STREAMLIT_URL}/?page={quote(page)}"
     return STREAMLIT_URL
+
+
+def close_log_handles() -> None:
+    global streamlit_stdout, streamlit_stderr
+    for handle in (streamlit_stdout, streamlit_stderr):
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+    streamlit_stdout = None
+    streamlit_stderr = None
+
+
+def last_log_lines(path: Path, n_lines: int = 8) -> str:
+    if not path.exists():
+        return ""
+    try:
+        return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-n_lines:])
+    except OSError:
+        return ""
 
 
 def launch_tkinter() -> None:
@@ -84,7 +142,7 @@ def launch_tkinter() -> None:
             set_status("Streamlit server is not running.")
 
     def start_app() -> None:
-        global streamlit_process
+        global streamlit_process, streamlit_stdout, streamlit_stderr
         if process_running():
             set_status(f"App is already running at {STREAMLIT_URL}")
             webbrowser.open(STREAMLIT_URL)
@@ -99,21 +157,41 @@ def launch_tkinter() -> None:
             creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
         try:
+            stdout_path, stderr_path = streamlit_log_paths()
+            close_log_handles()
+            streamlit_stdout = stdout_path.open("w", encoding="utf-8")
+            streamlit_stderr = stderr_path.open("w", encoding="utf-8")
             streamlit_process = subprocess.Popen(
                 streamlit_command(),
                 cwd=ROOT,
-                env={**os.environ, "STREAMLIT_BROWSER_GATHER_USAGE_STATS": "false"},
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                env={
+                    **os.environ,
+                    "PATH": f"{launcher_python().parent}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "STREAMLIT_BROWSER_GATHER_USAGE_STATS": "false",
+                },
+                stdout=streamlit_stdout,
+                stderr=streamlit_stderr,
                 creationflags=creationflags,
             )
         except OSError as exc:
             set_status(f"Could not start Streamlit: {exc}")
+            close_log_handles()
             return
 
         set_status("Starting Streamlit...")
         root.update_idletasks()
-        time.sleep(1.2)
+        for _ in range(60):
+            time.sleep(0.5)
+            root.update_idletasks()
+            if server_responding(timeout=0.4):
+                webbrowser.open(browser_url())
+                refresh_status()
+                return
+            if streamlit_process.poll() is not None:
+                stderr_tail = last_log_lines(streamlit_log_paths()[1])
+                close_log_handles()
+                set_status(f"Streamlit exited early. Check launcher_streamlit_stderr.log. {stderr_tail}")
+                return
         webbrowser.open(browser_url())
         refresh_status()
 
@@ -131,6 +209,7 @@ def launch_tkinter() -> None:
             streamlit_process.kill()
             streamlit_process.wait(timeout=5)
         streamlit_process = None
+        close_log_handles()
         refresh_status()
 
     def open_browser() -> None:
