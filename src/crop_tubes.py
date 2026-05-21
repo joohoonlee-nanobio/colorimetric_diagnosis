@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import pandas as pd
+
+from src.image_io import read_bgr, write_bgr
+
+
+def crop_single_tube(
+    image_path: str | Path,
+    box: dict,
+    output_path: str | Path,
+    margin_px: int = 8,
+    target_size: tuple[int, int] = (256, 512),
+) -> str:
+    image = read_bgr(image_path)
+    height, width = image.shape[:2]
+    x, y, w, h = [int(box[key]) for key in ("x", "y", "w", "h")]
+    bottom_trim = float(box.get("bottom_trim_fraction", 0.04) or 0.0)
+    bottom_trim = min(max(bottom_trim, 0.0), 0.35)
+
+    x1 = max(0, x - margin_px)
+    y1 = max(0, y - margin_px)
+    x2 = min(width, x + w + margin_px)
+    y2 = min(height, y + int(h * (1.0 - bottom_trim)) + margin_px)
+    crop = image[y1:y2, x1:x2]
+    if target_size:
+        crop = cv2.resize(crop, target_size, interpolation=cv2.INTER_AREA)
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    write_bgr(output_path, crop)
+    return str(output_path)
+
+
+def crop_all_tubes(
+    image_path: str | Path,
+    boxes_df: pd.DataFrame,
+    output_dir: str | Path,
+    date_token: str,
+    set_id: str,
+    strip_id: str,
+    margin_px: int = 8,
+    target_size: tuple[int, int] = (256, 512),
+) -> pd.DataFrame:
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    records = []
+    for _, row in boxes_df.sort_values("tube_position").iterrows():
+        position = int(row["tube_position"])
+        filename = f"{date_token}_{set_id}_{strip_id}_pos{position:02d}_crop.jpg"
+        crop_path = output_dir / filename
+        crop_single_tube(image_path, row.to_dict(), crop_path, margin_px=margin_px, target_size=target_size)
+        record = row.to_dict()
+        record["crop_image_path"] = str(crop_path)
+        records.append(record)
+    return pd.DataFrame(records)

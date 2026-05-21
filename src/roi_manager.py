@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+
+from src.metadata_manager import roi_template_id_for_strip, roi_template_id_for_tube
+
+
+ROI_TEMPLATE_COLUMNS = [
+    "roi_template_id",
+    "date",
+    "set_id",
+    "strip_id",
+    "tube_position",
+    "scope",
+    "liquid_x1_frac",
+    "liquid_y1_frac",
+    "liquid_x2_frac",
+    "liquid_y2_frac",
+    "pellet_x1_frac",
+    "pellet_y1_frac",
+    "pellet_x2_frac",
+    "pellet_y2_frac",
+    "background_x1_frac",
+    "background_y1_frac",
+    "background_x2_frac",
+    "background_y2_frac",
+    "source_crop_image_path",
+]
+
+REQUIRED_ROI_FIELDS = [
+    "liquid_x1_frac",
+    "liquid_y1_frac",
+    "liquid_x2_frac",
+    "liquid_y2_frac",
+    "pellet_x1_frac",
+    "pellet_y1_frac",
+    "pellet_x2_frac",
+    "pellet_y2_frac",
+]
+
+ROI_FIELD_PREFIXES = {
+    "Liquid ROI": "liquid",
+    "Pellet ROI": "pellet",
+    "Background ROI": "background",
+}
+
+
+def load_roi_templates(path: str | Path) -> pd.DataFrame:
+    path = Path(path)
+    if not path.exists():
+        return pd.DataFrame(columns=ROI_TEMPLATE_COLUMNS)
+    df = pd.read_csv(path, dtype={"tube_position": "object"})
+    for column in ROI_TEMPLATE_COLUMNS:
+        if column not in df.columns:
+            df[column] = ""
+    return df[ROI_TEMPLATE_COLUMNS]
+
+
+def save_roi_templates(df: pd.DataFrame, path: str | Path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    output = df.copy()
+    for column in ROI_TEMPLATE_COLUMNS:
+        if column not in output.columns:
+            output[column] = ""
+    output[ROI_TEMPLATE_COLUMNS].to_csv(path, index=False)
+
+
+def _to_float(value) -> float | None:
+    try:
+        if pd.isna(value):
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def has_required_rois(template: dict | pd.Series | None) -> bool:
+    if template is None:
+        return False
+    data = template.to_dict() if isinstance(template, pd.Series) else template
+    for field in REQUIRED_ROI_FIELDS:
+        value = _to_float(data.get(field))
+        if value is None:
+            return False
+    return True
+
+
+def strip_template_id(date_value, set_id: str, strip_id: str) -> str:
+    return roi_template_id_for_strip(date_value, set_id, strip_id)
+
+
+def tube_template_id(date_value, set_id: str, strip_id: str, tube_position: int) -> str:
+    return roi_template_id_for_tube(date_value, set_id, strip_id, tube_position)
+
+
+def blank_template(date_value, set_id: str, strip_id: str, crop_image_path: str = "") -> dict:
+    return {
+        "roi_template_id": strip_template_id(date_value, set_id, strip_id),
+        "date": str(date_value),
+        "set_id": set_id,
+        "strip_id": strip_id,
+        "tube_position": "",
+        "scope": "strip",
+        "liquid_x1_frac": "",
+        "liquid_y1_frac": "",
+        "liquid_x2_frac": "",
+        "liquid_y2_frac": "",
+        "pellet_x1_frac": "",
+        "pellet_y1_frac": "",
+        "pellet_x2_frac": "",
+        "pellet_y2_frac": "",
+        "background_x1_frac": "",
+        "background_y1_frac": "",
+        "background_x2_frac": "",
+        "background_y2_frac": "",
+        "source_crop_image_path": crop_image_path,
+    }
+
+
+def get_template_by_id(templates_df: pd.DataFrame, roi_template_id: str) -> dict | None:
+    if templates_df.empty or not roi_template_id:
+        return None
+    matched = templates_df[templates_df["roi_template_id"].astype(str) == str(roi_template_id)]
+    if matched.empty:
+        return None
+    return matched.iloc[-1].to_dict()
+
+
+def get_strip_template(templates_df: pd.DataFrame, date_value, set_id: str, strip_id: str) -> dict | None:
+    return get_template_by_id(templates_df, strip_template_id(date_value, set_id, strip_id))
+
+
+def get_effective_template(templates_df: pd.DataFrame, manifest_row: pd.Series | dict) -> dict | None:
+    data = manifest_row.to_dict() if isinstance(manifest_row, pd.Series) else manifest_row
+    try:
+        position = int(data.get("tube_position", 0))
+    except (TypeError, ValueError):
+        position = 0
+    if position:
+        tube_template = get_template_by_id(
+            templates_df,
+            tube_template_id(data.get("date", ""), data.get("set_id", ""), data.get("strip_id", ""), position),
+        )
+        if has_required_rois(tube_template):
+            return tube_template
+    template_id = str(data.get("roi_template_id", ""))
+    template = get_template_by_id(templates_df, template_id)
+    if has_required_rois(template):
+        return template
+    return get_strip_template(templates_df, data.get("date", ""), data.get("set_id", ""), data.get("strip_id", ""))
+
+
+def upsert_template(templates_df: pd.DataFrame, template: dict) -> pd.DataFrame:
+    output = templates_df.copy()
+    for column in ROI_TEMPLATE_COLUMNS:
+        if column not in output.columns:
+            output[column] = ""
+        if column not in template:
+            template[column] = ""
+    output = output[output["roi_template_id"].astype(str) != str(template["roi_template_id"])]
+    output = pd.concat([output, pd.DataFrame([template])[ROI_TEMPLATE_COLUMNS]], ignore_index=True)
+    return output[ROI_TEMPLATE_COLUMNS]
+
+
+def rect_from_canvas_json(canvas_json: dict | None, canvas_width: int, canvas_height: int) -> tuple[float, float, float, float] | None:
+    if not canvas_json:
+        return None
+    objects = canvas_json.get("objects", [])
+    rects = [obj for obj in objects if obj.get("type") == "rect"]
+    if not rects:
+        return None
+    obj = rects[-1]
+    left = float(obj.get("left", 0.0))
+    top = float(obj.get("top", 0.0))
+    width = float(obj.get("width", 0.0)) * float(obj.get("scaleX", 1.0))
+    height = float(obj.get("height", 0.0)) * float(obj.get("scaleY", 1.0))
+    x1 = max(0.0, min(1.0, left / canvas_width))
+    y1 = max(0.0, min(1.0, top / canvas_height))
+    x2 = max(0.0, min(1.0, (left + width) / canvas_width))
+    y2 = max(0.0, min(1.0, (top + height) / canvas_height))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def set_roi_rect(template: dict, roi_name: str, rect: tuple[float, float, float, float]) -> dict:
+    prefix = ROI_FIELD_PREFIXES[roi_name]
+    x1, y1, x2, y2 = rect
+    template[f"{prefix}_x1_frac"] = x1
+    template[f"{prefix}_y1_frac"] = y1
+    template[f"{prefix}_x2_frac"] = x2
+    template[f"{prefix}_y2_frac"] = y2
+    return template
+
+
+def template_to_fraction_rect(template: dict | pd.Series, prefix: str) -> tuple[float, float, float, float] | None:
+    data = template.to_dict() if isinstance(template, pd.Series) else template
+    fields = [f"{prefix}_x1_frac", f"{prefix}_y1_frac", f"{prefix}_x2_frac", f"{prefix}_y2_frac"]
+    values = [_to_float(data.get(field)) for field in fields]
+    if any(value is None for value in values):
+        return None
+    x1, y1, x2, y2 = values
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
