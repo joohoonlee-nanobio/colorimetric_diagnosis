@@ -872,8 +872,10 @@ def hydrate_csv_exports_from_db() -> None:
                 if key not in values:
                     values[key] = value
             records.append(values)
+        FEATURE_CSV.parent.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(records).to_csv(FEATURE_CSV, index=False)
     if not scores.empty and not SCORE_CSV.exists():
+        SCORE_CSV.parent.mkdir(parents=True, exist_ok=True)
         scores.to_csv(SCORE_CSV, index=False)
 
 

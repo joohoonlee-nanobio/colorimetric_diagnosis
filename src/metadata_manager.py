@@ -216,6 +216,7 @@ def migrate_manifest(df: pd.DataFrame) -> pd.DataFrame:
     for column in MANIFEST_COLUMNS:
         if column not in output.columns:
             output[column] = ""
+        output[column] = output[column].astype("object")
 
     for idx, row in output.iterrows():
         role = row.get("role", "Clinical Sample")
