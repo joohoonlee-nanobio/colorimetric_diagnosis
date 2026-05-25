@@ -144,6 +144,8 @@ def init_db(db_path: str | Path) -> None:
                 liquid_roi_json TEXT,
                 pellet_roi_json TEXT,
                 background_roi_json TEXT,
+                tube_body_mask_json TEXT,
+                mask_type TEXT,
                 coordinate_type TEXT,
                 created_at TEXT,
                 FOREIGN KEY(strip_id) REFERENCES strips(strip_id)
@@ -155,6 +157,8 @@ def init_db(db_path: str | Path) -> None:
                 liquid_roi_json TEXT,
                 pellet_roi_json TEXT,
                 background_roi_json TEXT,
+                tube_body_mask_json TEXT,
+                mask_type TEXT,
                 created_at TEXT,
                 FOREIGN KEY(sample_id) REFERENCES tubes(sample_id)
             );
@@ -218,6 +222,16 @@ def init_db(db_path: str | Path) -> None:
             );
             """
         )
+        _ensure_column(conn, "roi_templates", "tube_body_mask_json", "TEXT")
+        _ensure_column(conn, "roi_templates", "mask_type", "TEXT")
+        _ensure_column(conn, "tube_roi_overrides", "tube_body_mask_json", "TEXT")
+        _ensure_column(conn, "tube_roi_overrides", "mask_type", "TEXT")
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, column_type: str) -> None:
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
 
 
 def save_strip(
@@ -334,6 +348,8 @@ def save_roi_template(
     liquid_roi: Any = None,
     pellet_roi: Any = None,
     background_roi: Any = None,
+    tube_body_mask: Any = None,
+    mask_type: str = "",
     coordinate_type: str = "fractional_relative_to_resized_crop",
 ) -> None:
     init_db(db_path)
@@ -342,14 +358,16 @@ def save_roi_template(
             """
             INSERT INTO roi_templates (
                 roi_template_id, strip_id, liquid_roi_json, pellet_roi_json,
-                background_roi_json, coordinate_type, created_at
+                background_roi_json, tube_body_mask_json, mask_type, coordinate_type, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(roi_template_id) DO UPDATE SET
                 strip_id=excluded.strip_id,
                 liquid_roi_json=excluded.liquid_roi_json,
                 pellet_roi_json=excluded.pellet_roi_json,
                 background_roi_json=excluded.background_roi_json,
+                tube_body_mask_json=excluded.tube_body_mask_json,
+                mask_type=excluded.mask_type,
                 coordinate_type=excluded.coordinate_type
             """,
             (
@@ -358,6 +376,8 @@ def save_roi_template(
                 _json(liquid_roi),
                 _json(pellet_roi),
                 _json(background_roi),
+                _json(tube_body_mask),
+                mask_type,
                 coordinate_type,
                 _now(),
             ),
@@ -372,6 +392,8 @@ def save_roi_override(
     liquid_roi: Any = None,
     pellet_roi: Any = None,
     background_roi: Any = None,
+    tube_body_mask: Any = None,
+    mask_type: str = "",
 ) -> None:
     init_db(db_path)
     with get_connection(db_path) as conn:
@@ -379,16 +401,27 @@ def save_roi_override(
             """
             INSERT INTO tube_roi_overrides (
                 override_id, sample_id, liquid_roi_json, pellet_roi_json,
-                background_roi_json, created_at
+                background_roi_json, tube_body_mask_json, mask_type, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(override_id) DO UPDATE SET
                 sample_id=excluded.sample_id,
                 liquid_roi_json=excluded.liquid_roi_json,
                 pellet_roi_json=excluded.pellet_roi_json,
-                background_roi_json=excluded.background_roi_json
+                background_roi_json=excluded.background_roi_json,
+                tube_body_mask_json=excluded.tube_body_mask_json,
+                mask_type=excluded.mask_type
             """,
-            (override_id, sample_id, _json(liquid_roi), _json(pellet_roi), _json(background_roi), _now()),
+            (
+                override_id,
+                sample_id,
+                _json(liquid_roi),
+                _json(pellet_roi),
+                _json(background_roi),
+                _json(tube_body_mask),
+                mask_type,
+                _now(),
+            ),
         )
 
 

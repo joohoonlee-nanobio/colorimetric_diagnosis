@@ -14,6 +14,7 @@ def compute_image_scores(
     features_df: pd.DataFrame,
     output_csv: str | Path | None = None,
     clip_range: tuple[float, float] = (-0.5, 1.5),
+    selected_strip_ids: list[str] | None = None,
 ) -> pd.DataFrame:
     if features_df.empty:
         scores = pd.DataFrame()
@@ -23,6 +24,9 @@ def compute_image_scores(
         return scores
 
     df = features_df.copy()
+    if selected_strip_ids is not None and "strip_id" in df.columns:
+        selected = {str(value) for value in selected_strip_ids}
+        df = df[df["strip_id"].astype(str).isin(selected)].copy()
     if "role" in df.columns:
         df = df[df["role"] != "Exclude"].copy()
     if "qc_status" in df.columns:

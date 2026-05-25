@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -26,6 +27,13 @@ ROI_TEMPLATE_COLUMNS = [
     "background_y1_frac",
     "background_x2_frac",
     "background_y2_frac",
+    "mask_type",
+    "mask_coordinates_json",
+    "tube_body_top_y_frac",
+    "tube_body_bottom_y_frac",
+    "tube_body_top_width_frac",
+    "tube_body_bottom_width_frac",
+    "tube_body_center_x_frac",
     "source_crop_image_path",
 ]
 
@@ -116,6 +124,13 @@ def blank_template(date_value, set_id: str, strip_id: str, crop_image_path: str 
         "background_y1_frac": "",
         "background_x2_frac": "",
         "background_y2_frac": "",
+        "mask_type": "",
+        "mask_coordinates_json": "",
+        "tube_body_top_y_frac": "",
+        "tube_body_bottom_y_frac": "",
+        "tube_body_top_width_frac": "",
+        "tube_body_bottom_width_frac": "",
+        "tube_body_center_x_frac": "",
         "source_crop_image_path": crop_image_path,
     }
 
@@ -206,3 +221,87 @@ def template_to_fraction_rect(template: dict | pd.Series, prefix: str) -> tuple[
     if x2 <= x1 or y2 <= y1:
         return None
     return x1, y1, x2, y2
+
+
+def set_tube_body_trapezoid(
+    template: dict,
+    *,
+    top_y_frac: float,
+    bottom_y_frac: float,
+    top_width_frac: float,
+    bottom_width_frac: float,
+    center_x_frac: float,
+) -> dict:
+    template["mask_type"] = "trapezoid"
+    template["tube_body_top_y_frac"] = float(top_y_frac)
+    template["tube_body_bottom_y_frac"] = float(bottom_y_frac)
+    template["tube_body_top_width_frac"] = float(top_width_frac)
+    template["tube_body_bottom_width_frac"] = float(bottom_width_frac)
+    template["tube_body_center_x_frac"] = float(center_x_frac)
+    coordinates = {
+        "top_y_frac": float(top_y_frac),
+        "bottom_y_frac": float(bottom_y_frac),
+        "top_width_fraction": float(top_width_frac),
+        "bottom_width_fraction": float(bottom_width_frac),
+        "center_x_frac": float(center_x_frac),
+    }
+    template["mask_coordinates_json"] = json.dumps(coordinates, sort_keys=True)
+    return template
+
+
+def clear_tube_body_mask(template: dict) -> dict:
+    for column in [
+        "mask_type",
+        "mask_coordinates_json",
+        "tube_body_top_y_frac",
+        "tube_body_bottom_y_frac",
+        "tube_body_top_width_frac",
+        "tube_body_bottom_width_frac",
+        "tube_body_center_x_frac",
+    ]:
+        template[column] = ""
+    return template
+
+
+def template_to_tube_body_mask_spec(template: dict | pd.Series | None) -> dict | None:
+    if template is None:
+        return None
+    data = template.to_dict() if isinstance(template, pd.Series) else template
+    mask_type = str(data.get("mask_type", "")).strip().lower()
+    coordinates_text = str(data.get("mask_coordinates_json", "") or "").strip()
+
+    if coordinates_text:
+        try:
+            coordinates = json.loads(coordinates_text)
+        except json.JSONDecodeError:
+            coordinates = {}
+        if not mask_type:
+            mask_type = str(coordinates.get("mask_type", "trapezoid")).strip().lower()
+        if mask_type == "trapezoid":
+            return {
+                "mask_type": "trapezoid",
+                "top_y_frac": _to_float(coordinates.get("top_y_frac")),
+                "bottom_y_frac": _to_float(coordinates.get("bottom_y_frac")),
+                "top_width_fraction": _to_float(coordinates.get("top_width_fraction")),
+                "bottom_width_fraction": _to_float(coordinates.get("bottom_width_fraction")),
+                "center_x_frac": _to_float(coordinates.get("center_x_frac")),
+            }
+        if mask_type == "polygon":
+            return {
+                "mask_type": "polygon",
+                "points": coordinates.get("points", []),
+            }
+
+    if mask_type != "trapezoid":
+        return None
+    spec = {
+        "mask_type": "trapezoid",
+        "top_y_frac": _to_float(data.get("tube_body_top_y_frac")),
+        "bottom_y_frac": _to_float(data.get("tube_body_bottom_y_frac")),
+        "top_width_fraction": _to_float(data.get("tube_body_top_width_frac")),
+        "bottom_width_fraction": _to_float(data.get("tube_body_bottom_width_frac")),
+        "center_x_frac": _to_float(data.get("tube_body_center_x_frac")),
+    }
+    if any(value is None for key, value in spec.items() if key != "mask_type"):
+        return None
+    return spec

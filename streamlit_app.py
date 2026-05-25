@@ -31,6 +31,7 @@ if not hasattr(_streamlit_image_module, "image_to_url"):
 
 from streamlit_drawable_canvas import st_canvas
 
+from src.composite_scoring import apply_composite_score
 from src.crop_tubes import crop_all_tubes
 from src.database import (
     export_csv_tables,
@@ -81,6 +82,7 @@ from src.prediction import available_prediction_modes, load_model_bundle, predic
 from src.reference_correction import correct_image_with_reference
 from src.roi_manager import (
     blank_template,
+    clear_tube_body_mask,
     get_effective_template,
     get_strip_template,
     get_template_by_id,
@@ -89,6 +91,8 @@ from src.roi_manager import (
     rect_from_canvas_json,
     save_roi_templates,
     set_roi_rect,
+    set_tube_body_trapezoid,
+    template_to_tube_body_mask_spec,
     upsert_template,
 )
 from src.scoring import compute_image_scores
@@ -518,6 +522,13 @@ def roi_rect_dict(row: pd.Series | dict, prefix: str) -> dict | None:
     return {"x1_frac": values[0], "y1_frac": values[1], "x2_frac": values[2], "y2_frac": values[3]}
 
 
+def tube_body_mask_dict(row: pd.Series | dict) -> dict | None:
+    spec = template_to_tube_body_mask_spec(row)
+    if spec is None:
+        return None
+    return spec
+
+
 def sync_crop_metadata_to_db(crop_meta: pd.DataFrame) -> None:
     if crop_meta.empty:
         return
@@ -649,6 +660,8 @@ def sync_roi_templates_to_db(templates: pd.DataFrame, *, overrides: bool = False
                 liquid_roi=roi_rect_dict(row, "liquid"),
                 pellet_roi=roi_rect_dict(row, "pellet"),
                 background_roi=roi_rect_dict(row, "background"),
+                tube_body_mask=tube_body_mask_dict(row),
+                mask_type=str(row.get("mask_type", "")),
             )
         else:
             db_save_strip(
@@ -665,6 +678,8 @@ def sync_roi_templates_to_db(templates: pd.DataFrame, *, overrides: bool = False
                 liquid_roi=roi_rect_dict(row, "liquid"),
                 pellet_roi=roi_rect_dict(row, "pellet"),
                 background_roi=roi_rect_dict(row, "background"),
+                tube_body_mask=tube_body_mask_dict(row),
+                mask_type=str(row.get("mask_type", "")),
             )
 
 
@@ -694,6 +709,17 @@ def sync_scores_to_db(scores: pd.DataFrame) -> None:
             normalized_score_clipped=row.get("normalized_score_clipped"),
             score_metric_used="blue_release_score",
         )
+
+
+def _save_selected_features(features: pd.DataFrame, selected_strips: list[str]) -> pd.DataFrame:
+    selected = {str(strip) for strip in selected_strips}
+    existing = pd.read_csv(FEATURE_CSV) if FEATURE_CSV.exists() else pd.DataFrame()
+    if not existing.empty and "strip_id" in existing.columns:
+        existing = existing[~existing["strip_id"].astype(str).isin(selected)].copy()
+    combined = pd.concat([existing, features], ignore_index=True) if not existing.empty else features.copy()
+    FEATURE_CSV.parent.mkdir(parents=True, exist_ok=True)
+    combined.to_csv(FEATURE_CSV, index=False)
+    return combined
 
 
 def sync_existing_csvs_to_db() -> None:
@@ -839,6 +865,16 @@ def hydrate_csv_exports_from_db() -> None:
                     row[f"{prefix}_y1_frac"] = rect.get("y1_frac", "")
                     row[f"{prefix}_x2_frac"] = rect.get("x2_frac", "")
                     row[f"{prefix}_y2_frac"] = rect.get("y2_frac", "")
+            mask_json = str(template.get("tube_body_mask_json", "") or "").strip()
+            if mask_json and mask_json.lower() != "nan":
+                mask = json.loads(mask_json)
+                row["mask_type"] = template.get("mask_type", mask.get("mask_type", "trapezoid"))
+                row["mask_coordinates_json"] = json.dumps(mask, sort_keys=True)
+                row["tube_body_top_y_frac"] = mask.get("top_y_frac", "")
+                row["tube_body_bottom_y_frac"] = mask.get("bottom_y_frac", "")
+                row["tube_body_top_width_frac"] = mask.get("top_width_fraction", "")
+                row["tube_body_bottom_width_frac"] = mask.get("bottom_width_fraction", "")
+                row["tube_body_center_x_frac"] = mask.get("center_x_frac", "")
             rows.append(row)
         save_roi_templates(pd.DataFrame(rows), ROI_TEMPLATE_PATH)
 
@@ -860,6 +896,16 @@ def hydrate_csv_exports_from_db() -> None:
                     row[f"{prefix}_y1_frac"] = rect.get("y1_frac", "")
                     row[f"{prefix}_x2_frac"] = rect.get("x2_frac", "")
                     row[f"{prefix}_y2_frac"] = rect.get("y2_frac", "")
+            mask_json = str(override.get("tube_body_mask_json", "") or "").strip()
+            if mask_json and mask_json.lower() != "nan":
+                mask = json.loads(mask_json)
+                row["mask_type"] = override.get("mask_type", mask.get("mask_type", "trapezoid"))
+                row["mask_coordinates_json"] = json.dumps(mask, sort_keys=True)
+                row["tube_body_top_y_frac"] = mask.get("top_y_frac", "")
+                row["tube_body_bottom_y_frac"] = mask.get("bottom_y_frac", "")
+                row["tube_body_top_width_frac"] = mask.get("top_width_fraction", "")
+                row["tube_body_bottom_width_frac"] = mask.get("bottom_width_fraction", "")
+                row["tube_body_center_x_frac"] = mask.get("center_x_frac", "")
             rows.append(row)
         save_roi_templates(pd.DataFrame(rows), TUBE_ROI_OVERRIDE_PATH)
 
@@ -1440,6 +1486,17 @@ def missing_roi_template_rows(manifest: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(missing)
 
 
+def missing_tube_body_mask_rows(manifest: pd.DataFrame) -> pd.DataFrame:
+    missing = []
+    for _, row in manifest.iterrows():
+        if row_is_excluded(row):
+            continue
+        template, _ = roi_template_source_for_row(row)
+        if has_required_rois(template) and template_to_tube_body_mask_spec(template) is None:
+            missing.append(row)
+    return pd.DataFrame(missing)
+
+
 def _template_for_editor(
     templates: pd.DataFrame,
     date_value: str,
@@ -1497,6 +1554,50 @@ def _roi_editor_canvas(
     return template, False
 
 
+def _tube_body_mask_editor(
+    crop_image_path: str,
+    template: dict,
+    key: str,
+    title: str = "Tube body mask",
+) -> tuple[dict, bool]:
+    spec = template_to_tube_body_mask_spec(template) or {
+        "top_y_frac": 0.02,
+        "bottom_y_frac": 0.98,
+        "top_width_fraction": 0.82,
+        "bottom_width_fraction": 0.34,
+        "center_x_frac": 0.50,
+    }
+    st.markdown(f"**{title}**")
+    st.caption(
+        "Optional conical mask. The rectangular Liquid/Pellet ROI still defines the analysis range; "
+        "this mask removes outside-tube background from the lower tapered region."
+    )
+    col_a, col_b = st.columns(2)
+    top_y = col_a.slider("Mask top y", 0.0, 1.0, float(spec.get("top_y_frac", 0.02)), 0.01, key=f"{key}_top_y")
+    bottom_y = col_b.slider("Mask bottom y", 0.0, 1.0, float(spec.get("bottom_y_frac", 0.98)), 0.01, key=f"{key}_bottom_y")
+    col_c, col_d, col_e = st.columns(3)
+    top_width = col_c.slider("Top width fraction", 0.05, 1.0, float(spec.get("top_width_fraction", 0.82)), 0.01, key=f"{key}_top_width")
+    bottom_width = col_d.slider("Bottom width fraction", 0.02, 1.0, float(spec.get("bottom_width_fraction", 0.34)), 0.01, key=f"{key}_bottom_width")
+    center_x = col_e.slider("Center x", 0.0, 1.0, float(spec.get("center_x_frac", 0.50)), 0.01, key=f"{key}_center_x")
+
+    saved = False
+    cols = st.columns(2)
+    if cols[0].button("Save tube body mask", key=f"{key}_save_mask", disabled=bottom_y <= top_y):
+        template = set_tube_body_trapezoid(
+            template,
+            top_y_frac=top_y,
+            bottom_y_frac=bottom_y,
+            top_width_frac=top_width,
+            bottom_width_frac=bottom_width,
+            center_x_frac=center_x,
+        )
+        saved = True
+    if cols[1].button("Clear tube body mask", key=f"{key}_clear_mask"):
+        template = clear_tube_body_mask(template)
+        saved = True
+    return template, saved
+
+
 def roi_template_editor(
     date_value: str,
     set_id: str,
@@ -1527,6 +1628,15 @@ def roi_template_editor(
         template,
         key=f"strip_roi_canvas_{date_value}_{set_id}_{strip_id}_{roi_choice}",
     )
+    mask_template, mask_saved = _tube_body_mask_editor(
+        representative_path,
+        updated_template,
+        key=f"strip_tube_mask_{date_value}_{set_id}_{strip_id}",
+        title="Strip-level conical tube body mask",
+    )
+    if mask_saved:
+        updated_template = mask_template
+        saved = True
     if saved:
         updated_template["date"] = date_value
         updated_template["set_id"] = set_id
@@ -1542,6 +1652,8 @@ def roi_template_editor(
         template = updated_template
 
     latest_template = get_strip_template(load_roi_templates(ROI_TEMPLATE_PATH), date_value, set_id, strip_id) or template
+    if template_to_tube_body_mask_spec(latest_template) is None:
+        st.warning("No tube body mask is defined. Feature extraction will use rectangular ROIs and may include outside-tube background near the conical tip.")
     if has_required_rois(latest_template):
         preview_path = ROI_QC_DIR / f"{roi_template_id_for_strip(date_value, set_id, strip_id)}_preview.png"
         st.image(
@@ -1581,6 +1693,13 @@ def roi_template_editor(
             override_template,
             key=f"override_roi_canvas_{date_value}_{set_id}_{strip_id}_{selected_position}_{override_choice}",
         )
+        override_template, override_mask_saved = _tube_body_mask_editor(
+            selected_crop,
+            override_template,
+            key=f"override_tube_mask_{date_value}_{set_id}_{strip_id}_{selected_position}",
+            title="Tube-specific conical mask override",
+        )
+        override_saved = override_saved or override_mask_saved
         if override_saved:
             override_template["date"] = date_value
             override_template["set_id"] = set_id
@@ -1975,6 +2094,13 @@ def render_tube_roi_override_editor(row: pd.Series | dict, base_template: dict |
         template,
         key=f"annotation_override_canvas_{sample_id}_{roi_choice}",
     )
+    updated_template, mask_saved = _tube_body_mask_editor(
+        crop_path,
+        updated_template,
+        key=f"annotation_tube_mask_{sample_id}",
+        title="Tube-specific conical mask override",
+    )
+    saved = saved or mask_saved
     if saved:
         updated_template["date"] = date_value
         updated_template["set_id"] = set_id
@@ -2025,6 +2151,11 @@ def page_tube_annotation() -> None:
             col_img, col_meta = st.columns([1.15, 1.85])
             with col_img:
                 st.caption(f"ROI source = {roi_source}")
+                st.caption(
+                    "Tube body mask = defined"
+                    if template_to_tube_body_mask_spec(template) is not None
+                    else "Tube body mask = missing; rectangular ROI fallback"
+                )
                 if is_existing_path(crop_path):
                     crop_tab, overlay_tab = st.tabs(["Cropped tube", "ROI overlay"])
                     with crop_tab:
@@ -2126,26 +2257,36 @@ def page_feature_extraction() -> None:
         return
 
     st.write("Extract interpretable dye-release features from saved Liquid/Pellet ROIs and generate ROI QC overlays.")
-    missing_rois = missing_roi_template_rows(manifest)
+    all_strips = sorted(manifest["strip_id"].dropna().astype(str).unique().tolist()) if "strip_id" in manifest.columns else []
+    selected_strips = st.multiselect("Select strips for feature extraction/scoring", all_strips, default=all_strips)
+    selected_manifest = manifest[manifest["strip_id"].astype(str).isin({str(strip) for strip in selected_strips})].copy() if selected_strips else manifest.iloc[0:0].copy()
+    st.caption(f"Selected {len(selected_strips)} strip(s), {len(selected_manifest)} tube row(s).")
+    missing_rois = missing_roi_template_rows(selected_manifest)
     if not missing_rois.empty:
         st.warning(
             f"{len(missing_rois)} non-excluded tube(s) are missing required Liquid/Pellet ROI templates. "
             "Save the strip ROI template on ROI Editor before extracting features."
         )
-    if st.button("Run feature extraction and score calculation", type="primary"):
+    missing_masks = missing_tube_body_mask_rows(selected_manifest)
+    if not missing_masks.empty:
+        st.warning(
+            f"{len(missing_masks)} non-excluded tube(s) do not have a tube body mask. "
+            "Feature extraction will fall back to rectangular ROI behavior for those tubes."
+        )
+    if st.button("Run feature extraction and score calculation", type="primary", disabled=not selected_strips):
         if not missing_rois.empty:
             st.error("Feature extraction stopped because required ROIs are missing.")
             return
         features = extract_features_from_manifest(
-            manifest,
-            FEATURE_CSV,
+            selected_manifest,
+            None,
             ROI_QC_DIR,
             ROI_TEMPLATE_PATH,
             TUBE_ROI_OVERRIDE_PATH,
         )
-        scores = compute_image_scores(features, SCORE_CSV)
+        all_features = _save_selected_features(features, selected_strips)
+        scores, _ = _save_selected_scores(all_features, selected_strips)
         sync_features_to_db(features)
-        sync_scores_to_db(scores)
 
         if not features.empty:
             updated_manifest = manifest.copy()
@@ -2156,7 +2297,7 @@ def page_feature_extraction() -> None:
             )
             save_manifest(updated_manifest, MANIFEST_PATH)
 
-        st.success(f"Saved {len(features)} feature rows and {len(scores)} score rows.")
+        st.success(f"Saved {len(features)} feature rows and {len(scores)} score rows for selected strip(s).")
 
     if FEATURE_CSV.exists():
         features = pd.read_csv(FEATURE_CSV)
@@ -2213,12 +2354,111 @@ def filter_scoring_table(scores: pd.DataFrame, filter_mode: str) -> pd.DataFrame
     return scores.copy()
 
 
+def _score_selection_summary(features: pd.DataFrame, selected_strips: list[str]) -> pd.DataFrame:
+    if features.empty or "strip_id" not in features.columns:
+        return pd.DataFrame()
+    selected = {str(strip) for strip in selected_strips}
+    rows = features[features["strip_id"].astype(str).isin(selected)].copy()
+    if "role" in rows.columns:
+        rows = rows[rows["role"] != "Exclude"].copy()
+    if "qc_status" in rows.columns:
+        rows = rows[rows["qc_status"].fillna("").astype(str).str.lower() != "exclude"].copy()
+    return rows
+
+
+def _selected_score_counts(rows: pd.DataFrame) -> dict:
+    if rows.empty:
+        return {"tubes": 0, "ntc": 0, "target_calibration": 0, "clinical": 0}
+    target_label = pd.to_numeric(rows.get("target_label", pd.Series(index=rows.index)), errors="coerce")
+    role = rows.get("role", pd.Series("", index=rows.index)).fillna("").astype(str)
+    return {
+        "tubes": int(len(rows)),
+        "ntc": int((role == "NTC").sum()),
+        "target_calibration": int((role.isin(["Standard / Calibration", "Strong Positive Control"]) & (target_label == 1)).sum()),
+        "clinical": int((role == "Clinical Sample").sum()),
+    }
+
+
+def _clear_scores_for_sample_ids(sample_ids: list[str]) -> None:
+    if not sample_ids:
+        return
+    with get_connection(DB_PATH) as conn:
+        for start in range(0, len(sample_ids), 500):
+            chunk = sample_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            conn.execute(f"DELETE FROM image_scores WHERE sample_id IN ({placeholders})", chunk)
+
+
+def _save_selected_scores(features: pd.DataFrame, selected_strips: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    selected_scores = compute_image_scores(features, selected_strip_ids=selected_strips)
+    selected = {str(strip) for strip in selected_strips}
+    existing = pd.read_csv(SCORE_CSV) if SCORE_CSV.exists() else pd.DataFrame()
+    if not existing.empty and "strip_id" in existing.columns:
+        existing = existing[~existing["strip_id"].astype(str).isin(selected)].copy()
+    combined = pd.concat([existing, selected_scores], ignore_index=True) if not existing.empty else selected_scores.copy()
+    if combined.empty and len(combined.columns) == 0:
+        combined = pd.DataFrame(columns=["sample_id", "strip_id"])
+    SCORE_CSV.parent.mkdir(parents=True, exist_ok=True)
+    combined.to_csv(SCORE_CSV, index=False)
+
+    selected_sample_ids = selected_scores.get("sample_id", pd.Series(dtype=str)).dropna().astype(str).tolist()
+    source_sample_ids = (
+        features[features["strip_id"].astype(str).isin(selected)]["sample_id"].dropna().astype(str).tolist()
+        if "strip_id" in features.columns and "sample_id" in features.columns
+        else selected_sample_ids
+    )
+    _clear_scores_for_sample_ids(source_sample_ids)
+    sync_scores_to_db(selected_scores)
+    return selected_scores, combined
+
+
 def page_scoring() -> None:
     page_header("Scoring", "Review target on/off scoring and concentration response plots.")
+    if not FEATURE_CSV.exists():
+        st.info("Run Feature Extraction first to create image features.")
+        return
+    features = pd.read_csv(FEATURE_CSV)
+    if features.empty or "strip_id" not in features.columns:
+        st.info("No scored feature rows are available yet.")
+        return
+
+    all_strips = sorted(features["strip_id"].dropna().astype(str).unique().tolist())
+    selected_strips = st.multiselect("Select strips to score", all_strips, default=all_strips)
+    selected_feature_rows = _score_selection_summary(features, selected_strips)
+    counts = _selected_score_counts(selected_feature_rows)
+    stat_cols = st.columns(5)
+    stat_cols[0].metric("Selected strips", len(selected_strips))
+    stat_cols[1].metric("Tubes included", counts["tubes"])
+    stat_cols[2].metric("NTC tubes", counts["ntc"])
+    stat_cols[3].metric("Target calibration", counts["target_calibration"])
+    stat_cols[4].metric("Clinical samples", counts["clinical"])
+
+    if selected_strips:
+        for strip, strip_rows in selected_feature_rows.groupby("strip_id", dropna=False):
+            roles = strip_rows.get("role", pd.Series("", index=strip_rows.index)).fillna("").astype(str)
+            if not (roles == "NTC").any():
+                st.warning(f"Selected strip `{strip}` has no NTC. NTC-normalized score cannot be calculated reliably.")
+            if not (roles == "Strong Positive Control").any():
+                st.caption(f"Selected strip `{strip}` has no Strong Positive Control. The app will use NTC-delta scoring for that strip.")
+
+    button_cols = st.columns(3)
+    if button_cols[0].button("Score selected strips", type="primary", disabled=not selected_strips):
+        selected_scores, _ = _save_selected_scores(features, selected_strips)
+        st.success(f"Saved/updated {len(selected_scores)} score rows for {len(selected_strips)} selected strip(s).")
+    if button_cols[1].button("Score all strips"):
+        scores_all = compute_image_scores(features, SCORE_CSV)
+        sync_scores_to_db(scores_all)
+        st.success(f"Saved {len(scores_all)} score rows for all strips.")
+    if button_cols[2].button("Clear previous scores for selected strips and recalculate", disabled=not selected_strips):
+        selected_scores, _ = _save_selected_scores(features, selected_strips)
+        st.success(f"Cleared and recalculated {len(selected_scores)} score rows for selected strip(s).")
+
     scores = load_scoring_table()
     if scores.empty:
-        st.info("Run Feature Extraction first to create image scores.")
+        st.info("No image scores exist yet. Use the scoring buttons above.")
         return
+    if selected_strips and "strip_id" in scores.columns:
+        scores = scores[scores["strip_id"].astype(str).isin({str(strip) for strip in selected_strips})].copy()
 
     score_options = [
         option
@@ -2296,15 +2536,11 @@ def page_training() -> None:
     st.write(
         "Train only after enough independent calibration strips exist. This page uses grouped validation and feature-based ML; CNN models are intentionally disabled."
     )
-    mode = st.radio(
-        "Model mode",
-        ["Target On/Off classifier", "Score threshold model", "Concentration regression (future)"],
-        horizontal=True,
+    st.info(
+        "Training task: Target On/Off classification. This run compares blue-release threshold, "
+        "composite-score threshold, logistic regression, random forest, and SVM using target_label. "
+        "Concentration regression is not part of this workflow."
     )
-    if mode == "Concentration regression (future)":
-        st.info("Concentration regression is reserved for a later calibration module. Positive/Negative training below uses target_label.")
-    elif mode == "Score threshold model":
-        st.info("Threshold modeling uses image scores and target_label; concentration labels are not training targets.")
     if not FEATURE_CSV.exists() or not SCORE_CSV.exists():
         st.info("Run Feature Extraction first.")
         return
@@ -2332,12 +2568,25 @@ def page_training() -> None:
     )
     selected_labels = st.multiselect("Samples to use for training", labeled["label"].tolist(), default=labeled["label"].tolist())
     selected_sample_ids = labeled.loc[labeled["label"].isin(selected_labels), "sample_id"].tolist()
+    selected_rows = labeled[labeled["sample_id"].isin(selected_sample_ids)].copy()
+    selected_label_counts = selected_rows["target_label"].value_counts()
+    selected_group_count = selected_rows[group_col].nunique() if group_col in selected_rows.columns else 0
+    count_cols = st.columns(4)
+    count_cols[0].metric("Selected samples", f"{len(selected_sample_ids)} / {len(labeled)}")
+    count_cols[1].metric("No target", int(selected_label_counts.get(0, 0)))
+    count_cols[2].metric("Target", int(selected_label_counts.get(1, 0)))
+    count_cols[3].metric(f"{group_col} groups", int(selected_group_count))
+    if selected_rows["target_label"].nunique() < 2:
+        st.warning("Select at least one No target row and one Target row for Target On/Off training.")
 
-    col_l, col_u = st.columns(2)
-    lower = col_l.slider("Negative / Borderline probability threshold", 0.0, 1.0, 0.4, 0.01)
-    upper = col_u.slider("Borderline / Positive probability threshold", 0.0, 1.0, 0.6, 0.01)
+    lower = 0.4
+    upper = 0.6
+    st.caption(
+        "Clinical Positive / Negative / Borderline probability cutoffs are adjusted on the Clinical Prediction page. "
+        "The saved model bundle keeps defaults of Negative <= 0.4, Borderline 0.4-0.6, Positive >= 0.6."
+    )
 
-    train_disabled = not ready or len(selected_sample_ids) == 0 or lower >= upper
+    train_disabled = not ready or len(selected_sample_ids) == 0 or selected_rows["target_label"].nunique() < 2
     if st.button("Train feature-based ML models", type="primary", disabled=train_disabled):
         report = train_feature_models(
             table,
@@ -2382,12 +2631,49 @@ def page_training() -> None:
                     "precision": model_metrics.get("precision"),
                     "F1": model_metrics.get("f1"),
                     "accuracy": model_metrics.get("accuracy"),
-                    "threshold": model_metrics.get("threshold", model_metrics.get("classification_threshold")),
+                    "decision cutoff used for metrics": model_metrics.get(
+                        "threshold",
+                        model_metrics.get("classification_threshold"),
+                    ),
+                    "cutoff meaning": (
+                        f"{model_metrics.get('score_column', 'score')} >= cutoff means Target"
+                        if model_name in {"blue_release_threshold", "composite_score_threshold"}
+                        else "positive probability >= 0.5 means Target"
+                    ),
+                    "validation": model_metrics.get("validation_method", "grouped_cross_validation"),
                     "confusion_matrix [[TN, FP], [FN, TP]]": model_metrics.get("confusion_matrix"),
                 }
-            )
+        )
         st.dataframe(pd.DataFrame(metric_rows), use_container_width=True)
+        st.caption(
+            "For threshold rows, the cutoff is a score cutoff. For logistic regression, random forest, and SVM, "
+            "0.5 is only the probability cutoff used to calculate validation metrics."
+        )
+        st.caption(f"Persistent training report folder: `{report.get('run_dir', MODEL_DIR)}`")
+        if report.get("training_report_html"):
+            st.caption(f"Training report HTML: `{report['training_report_html']}`")
         st.json(report["metrics"])
+        logistic_paths = report.get("logistic_explanation_paths", {})
+        logistic_csv = logistic_paths.get("logistic_coefficients_csv", "")
+        if is_existing_path(logistic_csv):
+            st.subheader("Logistic Regression Coefficients")
+            st.dataframe(pd.read_csv(logistic_csv), use_container_width=True)
+            st.caption(
+                "Positive coefficients push toward Target/Positive. Negative coefficients push toward No target/Negative."
+            )
+        composite_weights_path = report.get("composite_weights_path", "")
+        if is_existing_path(composite_weights_path):
+            st.subheader("Composite Score Feature Weights")
+            st.dataframe(pd.read_csv(composite_weights_path), use_container_width=True)
+        composite_scores_path = report.get("composite_scores_path", "")
+        if is_existing_path(composite_scores_path):
+            st.subheader("Per-Sample Composite Scores")
+            composite_scores = pd.read_csv(composite_scores_path)
+            st.dataframe(composite_scores, use_container_width=True)
+            st.caption(f"Saved composite score table: `{composite_scores_path}`")
+        learning_logs = report.get("learning_log_paths", {})
+        if learning_logs.get("learning_log_txt"):
+            st.caption(f"Learning log: `{learning_logs['learning_log_txt']}`")
         for key, path in report.get("plot_paths", {}).items():
             if is_existing_path(path):
                 st.image(path, caption=key.replace("_", " ").title(), use_container_width=True)
@@ -2482,12 +2768,18 @@ def page_predict_clinical_strip() -> None:
         model_preview = load_model_bundle(current_model_path)
         available_modes = available_prediction_modes(model_preview)
         mode_labels = {
+            "blue_release_threshold": "Blue-release threshold",
+            "composite_score_threshold": "Composite score threshold",
             "threshold_model": "Threshold model",
             "logistic_regression": "Logistic regression",
             "random_forest": "Random forest",
             "svm": "SVM",
         }
-        default_mode = "threshold_model" if "threshold_model" in available_modes else model_preview.get("best_model_name", available_modes[0])
+        default_mode = (
+            "blue_release_threshold"
+            if "blue_release_threshold" in available_modes
+            else ("threshold_model" if "threshold_model" in available_modes else model_preview.get("best_model_name", available_modes[0]))
+        )
         default_index = available_modes.index(default_mode) if default_mode in available_modes else 0
         prediction_model_choice = st.selectbox(
             "Prediction model",
@@ -2496,8 +2788,8 @@ def page_predict_clinical_strip() -> None:
             format_func=lambda value: mode_labels.get(value, value),
             help="Threshold model is available as the primary Target On/Off mode. Logistic regression, random forest, and SVM use the saved feature-based ML bundle.",
         )
-        if prediction_model_choice == "threshold_model":
-            threshold_info = model_preview.get("threshold_model", {})
+        if prediction_model_choice in {"blue_release_threshold", "composite_score_threshold", "threshold_model"}:
+            threshold_info = model_preview.get(prediction_model_choice, model_preview.get("threshold_model", {}))
             st.caption(
                 f"Threshold mode uses `{threshold_info.get('score_column', 'normalized_score')}` "
                 f"with cutoff {float(threshold_info.get('threshold', 0.5)):.4g}."
@@ -2576,6 +2868,8 @@ def page_predict_clinical_strip() -> None:
         current_model_path = active_model_path()
         if current_model_path.exists():
             model_bundle = load_model_bundle(current_model_path)
+            if prediction_model_choice == "composite_score_threshold":
+                table, _ = apply_composite_score(table, model_bundle.get("composite_score"), prefer_table_anchors=True)
             clinical = table[table["role"] == "Clinical Sample"].copy()
             predictions = predict_with_model(
                 clinical,
