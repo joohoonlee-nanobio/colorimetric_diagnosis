@@ -488,7 +488,9 @@ def extract_features_from_manifest(
         features = extract_features_for_crop(crop_path, template, overlay_path)
         metadata = {
             "sample_id": sample_id,
+            "strip_uid": row.get("strip_uid", ""),
             "date": row.get("date", ""),
+            "group_id": row.get("group_id", ""),
             "set_id": row.get("set_id", ""),
             "strip_id": row.get("strip_id", ""),
             "tube_position": row.get("tube_position", ""),

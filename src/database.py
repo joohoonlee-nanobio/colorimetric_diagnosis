@@ -96,8 +96,10 @@ def init_db(db_path: str | Path) -> None:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS strips (
-                strip_id TEXT PRIMARY KEY,
+                strip_uid TEXT PRIMARY KEY,
+                strip_id TEXT,
                 date TEXT,
+                group_id TEXT,
                 set_id TEXT,
                 reaction_time_min REAL,
                 raw_image_path TEXT,
@@ -109,7 +111,11 @@ def init_db(db_path: str | Path) -> None:
 
             CREATE TABLE IF NOT EXISTS tubes (
                 sample_id TEXT PRIMARY KEY,
+                strip_uid TEXT,
                 strip_id TEXT,
+                date TEXT,
+                group_id TEXT,
+                set_id TEXT,
                 tube_position INTEGER,
                 crop_image_path TEXT,
                 roi_overlay_path TEXT,
@@ -122,11 +128,12 @@ def init_db(db_path: str | Path) -> None:
                 notes TEXT,
                 created_at TEXT,
                 crop_box_json TEXT,
-                FOREIGN KEY(strip_id) REFERENCES strips(strip_id)
+                FOREIGN KEY(strip_uid) REFERENCES strips(strip_uid)
             );
 
             CREATE TABLE IF NOT EXISTS color_corrections (
                 correction_id TEXT PRIMARY KEY,
+                strip_uid TEXT,
                 strip_id TEXT,
                 mode TEXT,
                 reference_roi_json TEXT,
@@ -135,11 +142,12 @@ def init_db(db_path: str | Path) -> None:
                 target_rgb_json TEXT,
                 channel_gains_json TEXT,
                 created_at TEXT,
-                FOREIGN KEY(strip_id) REFERENCES strips(strip_id)
+                FOREIGN KEY(strip_uid) REFERENCES strips(strip_uid)
             );
 
             CREATE TABLE IF NOT EXISTS roi_templates (
                 roi_template_id TEXT PRIMARY KEY,
+                strip_uid TEXT,
                 strip_id TEXT,
                 liquid_roi_json TEXT,
                 pellet_roi_json TEXT,
@@ -148,7 +156,7 @@ def init_db(db_path: str | Path) -> None:
                 mask_type TEXT,
                 coordinate_type TEXT,
                 created_at TEXT,
-                FOREIGN KEY(strip_id) REFERENCES strips(strip_id)
+                FOREIGN KEY(strip_uid) REFERENCES strips(strip_uid)
             );
 
             CREATE TABLE IF NOT EXISTS tube_roi_overrides (
@@ -190,6 +198,7 @@ def init_db(db_path: str | Path) -> None:
                 target_column TEXT,
                 validation_method TEXT,
                 group_column TEXT,
+                selected_strip_uids_json TEXT,
                 metrics_json TEXT,
                 created_at TEXT,
                 notes TEXT
@@ -211,6 +220,7 @@ def init_db(db_path: str | Path) -> None:
                 prediction_id TEXT PRIMARY KEY,
                 model_id TEXT,
                 sample_id TEXT,
+                strip_uid TEXT,
                 strip_id TEXT,
                 normalized_score REAL,
                 positive_probability REAL,
@@ -226,6 +236,24 @@ def init_db(db_path: str | Path) -> None:
         _ensure_column(conn, "roi_templates", "mask_type", "TEXT")
         _ensure_column(conn, "tube_roi_overrides", "tube_body_mask_json", "TEXT")
         _ensure_column(conn, "tube_roi_overrides", "mask_type", "TEXT")
+        _ensure_column(conn, "strips", "strip_uid", "TEXT")
+        _ensure_column(conn, "strips", "group_id", "TEXT")
+        _ensure_column(conn, "strips", "display_strip_id", "TEXT")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_strips_strip_uid ON strips(strip_uid)")
+        _ensure_column(conn, "tubes", "strip_uid", "TEXT")
+        _ensure_column(conn, "tubes", "date", "TEXT")
+        _ensure_column(conn, "tubes", "group_id", "TEXT")
+        _ensure_column(conn, "tubes", "set_id", "TEXT")
+        _ensure_column(conn, "color_corrections", "strip_uid", "TEXT")
+        _ensure_column(conn, "roi_templates", "strip_uid", "TEXT")
+        _ensure_column(conn, "training_runs", "selected_strip_uids_json", "TEXT")
+        _ensure_column(conn, "predictions", "strip_uid", "TEXT")
+        conn.execute("UPDATE strips SET strip_uid = strip_id WHERE (strip_uid IS NULL OR strip_uid = '')")
+        conn.execute("UPDATE strips SET display_strip_id = strip_id WHERE (display_strip_id IS NULL OR display_strip_id = '')")
+        conn.execute("UPDATE tubes SET strip_uid = strip_id WHERE (strip_uid IS NULL OR strip_uid = '')")
+        conn.execute("UPDATE roi_templates SET strip_uid = strip_id WHERE (strip_uid IS NULL OR strip_uid = '')")
+        conn.execute("UPDATE color_corrections SET strip_uid = strip_id WHERE (strip_uid IS NULL OR strip_uid = '')")
+        conn.execute("UPDATE predictions SET strip_uid = strip_id WHERE (strip_uid IS NULL OR strip_uid = '')")
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, column_type: str) -> None:
@@ -234,11 +262,25 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, column_typ
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
 
 
+def _primary_key_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})") if int(row["pk"] or 0) > 0}
+
+
+def _stripped(value: Any, fallback: str = "") -> str:
+    value = _clean_value(value)
+    if value in (None, ""):
+        return fallback
+    text = str(value).strip()
+    return text if text and text.lower() != "nan" else fallback
+
+
 def save_strip(
     db_path: str | Path,
     *,
     strip_id: str,
+    strip_uid: str | None = None,
     date: str = "",
+    group_id: str = "",
     set_id: str = "",
     reaction_time_min: Any = None,
     raw_image_path: Any = "",
@@ -248,17 +290,33 @@ def save_strip(
     project_root: str | Path | None = None,
 ) -> None:
     init_db(db_path)
+    uid = _stripped(strip_uid, _stripped(strip_id, "strip"))
+    visible_strip_id = _stripped(strip_id, uid)
     with get_connection(db_path) as conn:
+        pk_cols = _primary_key_columns(conn, "strips")
+        if "strip_uid" in pk_cols:
+            insert_strip_uid = uid
+            insert_strip_id = visible_strip_id
+            conflict_column = "strip_uid"
+        else:
+            # Backward-compatible database: the historical strip_id primary key stores the internal uid.
+            insert_strip_uid = uid
+            insert_strip_id = uid
+            conflict_column = "strip_id"
         conn.execute(
-            """
+            f"""
             INSERT INTO strips (
-                strip_id, date, set_id, reaction_time_min, raw_image_path,
-                corrected_image_path, correction_mode, created_at, notes
+                strip_uid, strip_id, display_strip_id, date, group_id, set_id,
+                reaction_time_min, raw_image_path, corrected_image_path,
+                correction_mode, created_at, notes
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(strip_id) DO UPDATE SET
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT({conflict_column}) DO UPDATE SET
+                strip_uid=excluded.strip_uid,
                 date=excluded.date,
+                group_id=excluded.group_id,
                 set_id=excluded.set_id,
+                display_strip_id=excluded.display_strip_id,
                 reaction_time_min=excluded.reaction_time_min,
                 raw_image_path=excluded.raw_image_path,
                 corrected_image_path=excluded.corrected_image_path,
@@ -266,8 +324,11 @@ def save_strip(
                 notes=excluded.notes
             """,
             (
-                strip_id,
+                insert_strip_uid,
+                insert_strip_id,
+                visible_strip_id,
                 str(date),
+                str(group_id),
                 str(set_id),
                 _float_or_none(reaction_time_min),
                 _rel_path(raw_image_path, project_root),
@@ -284,6 +345,10 @@ def save_tube(
     *,
     sample_id: str,
     strip_id: str,
+    strip_uid: str | None = None,
+    date: str = "",
+    group_id: str = "",
+    set_id: str = "",
     tube_position: int,
     crop_image_path: Any = "",
     roi_overlay_path: Any = "",
@@ -298,17 +363,26 @@ def save_tube(
     project_root: str | Path | None = None,
 ) -> None:
     init_db(db_path)
+    uid = _stripped(strip_uid, _stripped(strip_id, "strip"))
+    visible_strip_id = _stripped(strip_id, uid)
     with get_connection(db_path) as conn:
+        strips_legacy_pk = "strip_id" in _primary_key_columns(conn, "strips")
+        insert_strip_id = uid if strips_legacy_pk else visible_strip_id
         conn.execute(
             """
             INSERT INTO tubes (
-                sample_id, strip_id, tube_position, crop_image_path, roi_overlay_path,
-                role, sample_name, concentration_M, concentration_label, target_label,
-                qc_status, notes, created_at, crop_box_json
+                sample_id, strip_uid, strip_id, date, group_id, set_id,
+                tube_position, crop_image_path, roi_overlay_path, role, sample_name,
+                concentration_M, concentration_label, target_label, qc_status,
+                notes, created_at, crop_box_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(sample_id) DO UPDATE SET
+                strip_uid=excluded.strip_uid,
                 strip_id=excluded.strip_id,
+                date=excluded.date,
+                group_id=excluded.group_id,
+                set_id=excluded.set_id,
                 tube_position=excluded.tube_position,
                 crop_image_path=excluded.crop_image_path,
                 roi_overlay_path=excluded.roi_overlay_path,
@@ -323,7 +397,11 @@ def save_tube(
             """,
             (
                 sample_id,
-                strip_id,
+                uid,
+                insert_strip_id,
+                str(date),
+                str(group_id),
+                str(set_id),
                 int(tube_position),
                 _rel_path(crop_image_path, project_root),
                 _rel_path(roi_overlay_path, project_root),
@@ -345,6 +423,7 @@ def save_roi_template(
     *,
     roi_template_id: str,
     strip_id: str,
+    strip_uid: str | None = None,
     liquid_roi: Any = None,
     pellet_roi: Any = None,
     background_roi: Any = None,
@@ -353,15 +432,20 @@ def save_roi_template(
     coordinate_type: str = "fractional_relative_to_resized_crop",
 ) -> None:
     init_db(db_path)
+    uid = _stripped(strip_uid, _stripped(strip_id, "strip"))
+    visible_strip_id = _stripped(strip_id, uid)
     with get_connection(db_path) as conn:
+        strips_legacy_pk = "strip_id" in _primary_key_columns(conn, "strips")
+        insert_strip_id = uid if strips_legacy_pk else visible_strip_id
         conn.execute(
             """
             INSERT INTO roi_templates (
-                roi_template_id, strip_id, liquid_roi_json, pellet_roi_json,
+                roi_template_id, strip_uid, strip_id, liquid_roi_json, pellet_roi_json,
                 background_roi_json, tube_body_mask_json, mask_type, coordinate_type, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(roi_template_id) DO UPDATE SET
+                strip_uid=excluded.strip_uid,
                 strip_id=excluded.strip_id,
                 liquid_roi_json=excluded.liquid_roi_json,
                 pellet_roi_json=excluded.pellet_roi_json,
@@ -372,7 +456,8 @@ def save_roi_template(
             """,
             (
                 roi_template_id,
-                strip_id,
+                uid,
+                insert_strip_id,
                 _json(liquid_roi),
                 _json(pellet_roi),
                 _json(background_roi),
@@ -430,6 +515,7 @@ def save_color_correction(
     *,
     correction_id: str | None = None,
     strip_id: str,
+    strip_uid: str | None = None,
     mode: str,
     reference_roi: Any = None,
     measured_rgb_before: Any = None,
@@ -438,17 +524,22 @@ def save_color_correction(
     channel_gains: Any = None,
 ) -> str:
     init_db(db_path)
-    correction_id = correction_id or f"{strip_id}_correction_{uuid.uuid4().hex[:8]}"
+    uid = _stripped(strip_uid, _stripped(strip_id, "strip"))
+    visible_strip_id = _stripped(strip_id, uid)
+    correction_id = correction_id or f"{uid}_correction_{uuid.uuid4().hex[:8]}"
     with get_connection(db_path) as conn:
+        strips_legacy_pk = "strip_id" in _primary_key_columns(conn, "strips")
+        insert_strip_id = uid if strips_legacy_pk else visible_strip_id
         conn.execute(
             """
             INSERT INTO color_corrections (
-                correction_id, strip_id, mode, reference_roi_json,
+                correction_id, strip_uid, strip_id, mode, reference_roi_json,
                 measured_rgb_before_json, measured_rgb_after_json, target_rgb_json,
                 channel_gains_json, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(correction_id) DO UPDATE SET
+                strip_uid=excluded.strip_uid,
                 strip_id=excluded.strip_id,
                 mode=excluded.mode,
                 reference_roi_json=excluded.reference_roi_json,
@@ -459,7 +550,8 @@ def save_color_correction(
             """,
             (
                 correction_id,
-                strip_id,
+                uid,
+                insert_strip_id,
                 mode,
                 _json(reference_roi),
                 _json(measured_rgb_before),
@@ -540,6 +632,7 @@ def save_training_run(
     validation_method: str,
     group_column: str,
     metrics: dict,
+    selected_strip_uids: list[str] | None = None,
     notes: str = "",
 ) -> str:
     init_db(db_path)
@@ -549,9 +642,10 @@ def save_training_run(
             """
             INSERT INTO training_runs (
                 training_id, model_type, feature_set_name, feature_columns_json,
-                target_column, validation_method, group_column, metrics_json, created_at, notes
+                target_column, validation_method, group_column, selected_strip_uids_json,
+                metrics_json, created_at, notes
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(training_id) DO UPDATE SET
                 model_type=excluded.model_type,
                 feature_set_name=excluded.feature_set_name,
@@ -559,6 +653,7 @@ def save_training_run(
                 target_column=excluded.target_column,
                 validation_method=excluded.validation_method,
                 group_column=excluded.group_column,
+                selected_strip_uids_json=excluded.selected_strip_uids_json,
                 metrics_json=excluded.metrics_json,
                 notes=excluded.notes
             """,
@@ -570,6 +665,7 @@ def save_training_run(
                 target_column,
                 validation_method,
                 group_column,
+                _json(selected_strip_uids or []),
                 _json(metrics),
                 _now(),
                 notes,
@@ -631,24 +727,30 @@ def save_prediction_result(
     model_id: str | None = None,
     sample_id: str,
     strip_id: str,
+    strip_uid: str | None = None,
     normalized_score: Any = None,
     positive_probability: Any = None,
     final_call: str = "",
     qc_status: str = "",
 ) -> str:
     init_db(db_path)
+    uid = _stripped(strip_uid, _stripped(strip_id, "strip"))
+    visible_strip_id = _stripped(strip_id, uid)
     prediction_id = prediction_id or f"prediction_{sample_id}_{uuid.uuid4().hex[:8]}"
     with get_connection(db_path) as conn:
+        strips_legacy_pk = "strip_id" in _primary_key_columns(conn, "strips")
+        insert_strip_id = uid if strips_legacy_pk else visible_strip_id
         conn.execute(
             """
             INSERT INTO predictions (
-                prediction_id, model_id, sample_id, strip_id, normalized_score,
+                prediction_id, model_id, sample_id, strip_uid, strip_id, normalized_score,
                 positive_probability, final_call, qc_status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(prediction_id) DO UPDATE SET
                 model_id=excluded.model_id,
                 sample_id=excluded.sample_id,
+                strip_uid=excluded.strip_uid,
                 strip_id=excluded.strip_id,
                 normalized_score=excluded.normalized_score,
                 positive_probability=excluded.positive_probability,
@@ -659,7 +761,8 @@ def save_prediction_result(
                 prediction_id,
                 model_id,
                 sample_id,
-                strip_id,
+                uid,
+                insert_strip_id,
                 _float_or_none(normalized_score),
                 _float_or_none(positive_probability),
                 final_call,
@@ -809,14 +912,46 @@ def export_csv_tables(db_path: str | Path, output_dir: str | Path) -> dict[str, 
         strips = pd.read_sql_query("SELECT * FROM strips", conn)
         tubes = pd.read_sql_query("SELECT * FROM tubes", conn)
         if not tubes.empty:
-            manifest = tubes.merge(
-                strips[["strip_id", "date", "set_id", "reaction_time_min", "raw_image_path", "corrected_image_path"]],
-                on="strip_id",
-                how="left",
-            )
+            if "strip_uid" in strips.columns and "strip_uid" in tubes.columns:
+                strip_columns = [
+                    column
+                    for column in [
+                        "strip_uid",
+                        "display_strip_id",
+                        "strip_id",
+                        "date",
+                        "group_id",
+                        "set_id",
+                        "reaction_time_min",
+                        "raw_image_path",
+                        "corrected_image_path",
+                    ]
+                    if column in strips.columns
+                ]
+                manifest = tubes.merge(strips[strip_columns], on="strip_uid", how="left", suffixes=("", "_strip"))
+                if "display_strip_id" in manifest.columns:
+                    manifest["strip_id"] = manifest["display_strip_id"].fillna("").mask(
+                        manifest["display_strip_id"].fillna("").astype(str).str.strip().eq(""),
+                        manifest.get("strip_id", ""),
+                    )
+                for column in ["date", "group_id", "set_id"]:
+                    strip_column = f"{column}_strip"
+                    if strip_column in manifest.columns:
+                        manifest[column] = manifest.get(column, "").fillna("").mask(
+                            manifest.get(column, "").fillna("").astype(str).str.strip().eq(""),
+                            manifest[strip_column],
+                        )
+            else:
+                manifest = tubes.merge(
+                    strips[["strip_id", "date", "set_id", "reaction_time_min", "raw_image_path", "corrected_image_path"]],
+                    on="strip_id",
+                    how="left",
+                )
             columns = [
                 "sample_id",
+                "strip_uid",
                 "date",
+                "group_id",
                 "set_id",
                 "strip_id",
                 "tube_position",

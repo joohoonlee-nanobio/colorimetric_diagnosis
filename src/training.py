@@ -37,7 +37,9 @@ from src.composite_scoring import COMPOSITE_DERIVED_COLUMNS, apply_composite_sco
 
 NON_FEATURE_COLUMNS = {
     "sample_id",
+    "strip_uid",
     "date",
+    "group_id",
     "set_id",
     "strip_id",
     "tube_position",
@@ -112,7 +114,7 @@ def candidate_feature_columns(table: pd.DataFrame) -> list[str]:
 
 def training_readiness(
     table: pd.DataFrame,
-    group_col: str = "strip_id",
+    group_col: str = "strip_uid",
     min_groups: int = 3,
     min_per_class: int = 3,
 ) -> tuple[bool, list[str]]:
@@ -296,7 +298,7 @@ def _score_threshold_model(
     score_column: str,
     model_label: str,
     groups: np.ndarray | None = None,
-    group_col: str = "strip_id",
+    group_col: str = "strip_uid",
 ) -> dict:
     scores = pd.to_numeric(values, errors="coerce").to_numpy()
     threshold, training_metrics = _best_threshold(y, scores)

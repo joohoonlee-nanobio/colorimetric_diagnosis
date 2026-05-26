@@ -10,7 +10,9 @@ from src.metadata_manager import roi_template_id_for_strip, roi_template_id_for_
 
 ROI_TEMPLATE_COLUMNS = [
     "roi_template_id",
+    "strip_uid",
     "date",
+    "group_id",
     "set_id",
     "strip_id",
     "tube_position",
@@ -96,18 +98,41 @@ def has_required_rois(template: dict | pd.Series | None) -> bool:
     return True
 
 
-def strip_template_id(date_value, set_id: str, strip_id: str) -> str:
-    return roi_template_id_for_strip(date_value, set_id, strip_id)
+def strip_template_id(date_value, set_id: str, strip_id: str, group_id: str = "", strip_uid: str = "") -> str:
+    return roi_template_id_for_strip(date_value, set_id, strip_id, group_id=group_id, strip_uid=strip_uid)
 
 
-def tube_template_id(date_value, set_id: str, strip_id: str, tube_position: int) -> str:
-    return roi_template_id_for_tube(date_value, set_id, strip_id, tube_position)
+def tube_template_id(
+    date_value,
+    set_id: str,
+    strip_id: str,
+    tube_position: int,
+    group_id: str = "",
+    strip_uid: str = "",
+) -> str:
+    return roi_template_id_for_tube(
+        date_value,
+        set_id,
+        strip_id,
+        tube_position,
+        group_id=group_id,
+        strip_uid=strip_uid,
+    )
 
 
-def blank_template(date_value, set_id: str, strip_id: str, crop_image_path: str = "") -> dict:
+def blank_template(
+    date_value,
+    set_id: str,
+    strip_id: str,
+    crop_image_path: str = "",
+    group_id: str = "",
+    strip_uid: str = "",
+) -> dict:
     return {
-        "roi_template_id": strip_template_id(date_value, set_id, strip_id),
+        "roi_template_id": strip_template_id(date_value, set_id, strip_id, group_id=group_id, strip_uid=strip_uid),
+        "strip_uid": strip_uid,
         "date": str(date_value),
+        "group_id": group_id,
         "set_id": set_id,
         "strip_id": strip_id,
         "tube_position": "",
@@ -144,12 +169,24 @@ def get_template_by_id(templates_df: pd.DataFrame, roi_template_id: str) -> dict
     return matched.iloc[-1].to_dict()
 
 
-def get_strip_template(templates_df: pd.DataFrame, date_value, set_id: str, strip_id: str) -> dict | None:
-    return get_template_by_id(templates_df, strip_template_id(date_value, set_id, strip_id))
+def get_strip_template(
+    templates_df: pd.DataFrame,
+    date_value,
+    set_id: str,
+    strip_id: str,
+    group_id: str = "",
+    strip_uid: str = "",
+) -> dict | None:
+    return get_template_by_id(
+        templates_df,
+        strip_template_id(date_value, set_id, strip_id, group_id=group_id, strip_uid=strip_uid),
+    )
 
 
 def get_effective_template(templates_df: pd.DataFrame, manifest_row: pd.Series | dict) -> dict | None:
     data = manifest_row.to_dict() if isinstance(manifest_row, pd.Series) else manifest_row
+    group_id = str(data.get("group_id", ""))
+    strip_uid = str(data.get("strip_uid", ""))
     try:
         position = int(data.get("tube_position", 0))
     except (TypeError, ValueError):
@@ -157,7 +194,14 @@ def get_effective_template(templates_df: pd.DataFrame, manifest_row: pd.Series |
     if position:
         tube_template = get_template_by_id(
             templates_df,
-            tube_template_id(data.get("date", ""), data.get("set_id", ""), data.get("strip_id", ""), position),
+            tube_template_id(
+                data.get("date", ""),
+                data.get("set_id", ""),
+                data.get("strip_id", ""),
+                position,
+                group_id=group_id,
+                strip_uid=strip_uid,
+            ),
         )
         if has_required_rois(tube_template):
             return tube_template
@@ -165,7 +209,14 @@ def get_effective_template(templates_df: pd.DataFrame, manifest_row: pd.Series |
     template = get_template_by_id(templates_df, template_id)
     if has_required_rois(template):
         return template
-    return get_strip_template(templates_df, data.get("date", ""), data.get("set_id", ""), data.get("strip_id", ""))
+    return get_strip_template(
+        templates_df,
+        data.get("date", ""),
+        data.get("set_id", ""),
+        data.get("strip_id", ""),
+        group_id=group_id,
+        strip_uid=strip_uid,
+    )
 
 
 def upsert_template(templates_df: pd.DataFrame, template: dict) -> pd.DataFrame:

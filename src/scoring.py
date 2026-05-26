@@ -5,8 +5,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.metadata_manager import strip_uid_for
+
 
 def _strip_group_columns(df: pd.DataFrame) -> list[str]:
+    if "strip_uid" in df.columns:
+        return ["strip_uid"]
     return [column for column in ["date", "set_id", "strip_id"] if column in df.columns]
 
 
@@ -24,9 +28,25 @@ def compute_image_scores(
         return scores
 
     df = features_df.copy()
-    if selected_strip_ids is not None and "strip_id" in df.columns:
+    if selected_strip_ids is not None:
         selected = {str(value) for value in selected_strip_ids}
-        df = df[df["strip_id"].astype(str).isin(selected)].copy()
+        if "strip_uid" in df.columns:
+            df = df[df["strip_uid"].astype(str).isin(selected)].copy()
+        elif "strip_id" in df.columns:
+            if {"date", "set_id", "strip_id"}.issubset(df.columns):
+                group_values = df["group_id"] if "group_id" in df.columns else ""
+                fallback_uids = [
+                    strip_uid_for(date_value, group_id, set_id, strip_id)
+                    for date_value, group_id, set_id, strip_id in zip(
+                        df["date"],
+                        group_values if not isinstance(group_values, str) else [group_values] * len(df),
+                        df["set_id"],
+                        df["strip_id"],
+                    )
+                ]
+                df = df[pd.Series(fallback_uids, index=df.index).astype(str).isin(selected)].copy()
+            else:
+                df = df[df["strip_id"].astype(str).isin(selected)].copy()
     if "role" in df.columns:
         df = df[df["role"] != "Exclude"].copy()
     if "qc_status" in df.columns:
@@ -84,7 +104,9 @@ def compute_image_scores(
     df["normalized_score_clipped"] = df["normalized_score"].clip(*clip_range)
     score_columns = [
         "sample_id",
+        "strip_uid",
         "date",
+        "group_id",
         "set_id",
         "strip_id",
         "tube_position",

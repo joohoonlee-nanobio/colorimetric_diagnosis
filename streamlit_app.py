@@ -62,12 +62,14 @@ from src.metadata_manager import (
     date_token,
     load_crop_metadata,
     load_manifest,
+    normalize_group_id,
     reference_roi_to_text,
     roi_template_id_for_strip,
     roi_template_id_for_tube,
     sample_id_for,
     save_crop_metadata,
     save_manifest as save_manifest_csv,
+    strip_uid_for,
     target_label_for_role,
     upsert_rows,
 )
@@ -197,7 +199,9 @@ QC_OPTIONS = [
 ]
 
 COLOR_CORRECTION_COLUMNS = [
+    "strip_uid",
     "date",
+    "group_id",
     "set_id",
     "strip_id",
     "raw_image_path",
@@ -458,13 +462,18 @@ def row_is_excluded(row: pd.Series | dict) -> bool:
     return role == "Exclude" or qc_status == "exclude"
 
 
-def db_strip_id(date_value, set_id: str, strip_id: str) -> str:
-    return f"{date_token(date_value)}__{set_id}__{strip_id}"
+def db_strip_id(date_value, set_id: str, strip_id: str, group_id: str = "", strip_uid: str = "") -> str:
+    return str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
 
 
 def strip_id_from_db(value: str) -> str:
     parts = str(value).split("__", 2)
     return parts[2] if len(parts) == 3 else str(value)
+
+
+def strip_display_label(row: pd.Series | dict) -> str:
+    data = row.to_dict() if isinstance(row, pd.Series) else row
+    return f"{data.get('date', '')} | {data.get('group_id', 'default_group')} | {data.get('set_id', '')} | {data.get('strip_id', '')}"
 
 
 def abs_project_path(value) -> str:
@@ -534,11 +543,15 @@ def sync_crop_metadata_to_db(crop_meta: pd.DataFrame) -> None:
         return
     manifest = load_manifest(MANIFEST_PATH)
     manifest_by_sample = manifest.set_index("sample_id").to_dict("index") if not manifest.empty else {}
-    for _, first in crop_meta.drop_duplicates(["date", "set_id", "strip_id"]).iterrows():
-        strip_key = db_strip_id(first["date"], first["set_id"], first["strip_id"])
+    for _, first in crop_meta.drop_duplicates(["strip_uid"]).iterrows():
+        group_id = normalize_group_id(first.get("group_id", ""))
+        strip_uid = str(first.get("strip_uid", "") or "").strip() or strip_uid_for(first["date"], group_id, first["set_id"], first["strip_id"])
+        strip_key = db_strip_id(first["date"], first["set_id"], first["strip_id"], group_id=group_id, strip_uid=strip_uid)
         db_save_strip(
             DB_PATH,
-            strip_id=strip_key,
+            strip_uid=strip_key,
+            strip_id=str(first.get("strip_id", "")),
+            group_id=group_id,
             date=first.get("date", ""),
             set_id=first.get("set_id", ""),
             reaction_time_min=first.get("reaction_time_min", ""),
@@ -549,7 +562,9 @@ def sync_crop_metadata_to_db(crop_meta: pd.DataFrame) -> None:
         )
     for _, row in crop_meta.iterrows():
         position = int(row["tube_position"])
-        sample_id = sample_id_for(row["date"], row["set_id"], row["strip_id"], position)
+        group_id = normalize_group_id(row.get("group_id", ""))
+        strip_uid = str(row.get("strip_uid", "") or "").strip() or strip_uid_for(row["date"], group_id, row["set_id"], row["strip_id"])
+        sample_id = sample_id_for(row["date"], row["set_id"], row["strip_id"], position, group_id=group_id, strip_uid=strip_uid)
         old = manifest_by_sample.get(sample_id, {})
         crop_box = {
             "x": row.get("x", ""),
@@ -563,7 +578,11 @@ def sync_crop_metadata_to_db(crop_meta: pd.DataFrame) -> None:
         db_save_tube(
             DB_PATH,
             sample_id=sample_id,
-            strip_id=db_strip_id(row["date"], row["set_id"], row["strip_id"]),
+            strip_uid=db_strip_id(row["date"], row["set_id"], row["strip_id"], group_id=group_id, strip_uid=strip_uid),
+            strip_id=str(row.get("strip_id", "")),
+            date=str(row.get("date", "")),
+            group_id=group_id,
+            set_id=str(row.get("set_id", "")),
             tube_position=position,
             crop_image_path=portable_project_file_path(row.get("crop_image_path", old.get("crop_image_path", "")), CROPS_DIR),
             roi_overlay_path=old.get("roi_overlay_path", ""),
@@ -586,13 +605,26 @@ def sync_manifest_to_db(manifest: pd.DataFrame) -> None:
     crop_by_sample: dict[str, dict] = {}
     if not crop_meta.empty:
         for _, crop in crop_meta.iterrows():
-            sample_id = sample_id_for(crop["date"], crop["set_id"], crop["strip_id"], int(crop["tube_position"]))
+            group_id = normalize_group_id(crop.get("group_id", ""))
+            strip_uid = str(crop.get("strip_uid", "") or "").strip() or strip_uid_for(crop["date"], group_id, crop["set_id"], crop["strip_id"])
+            sample_id = sample_id_for(
+                crop["date"],
+                crop["set_id"],
+                crop["strip_id"],
+                int(crop["tube_position"]),
+                group_id=group_id,
+                strip_uid=strip_uid,
+            )
             crop_by_sample[sample_id] = crop.to_dict()
-    for _, first in manifest.drop_duplicates(["date", "set_id", "strip_id"]).iterrows():
-        strip_key = db_strip_id(first["date"], first["set_id"], first["strip_id"])
+    for _, first in manifest.drop_duplicates(["strip_uid"]).iterrows():
+        group_id = normalize_group_id(first.get("group_id", ""))
+        strip_uid = str(first.get("strip_uid", "") or "").strip() or strip_uid_for(first["date"], group_id, first["set_id"], first["strip_id"])
+        strip_key = db_strip_id(first["date"], first["set_id"], first["strip_id"], group_id=group_id, strip_uid=strip_uid)
         db_save_strip(
             DB_PATH,
-            strip_id=strip_key,
+            strip_uid=strip_key,
+            strip_id=str(first.get("strip_id", "")),
+            group_id=group_id,
             date=first.get("date", ""),
             set_id=first.get("set_id", ""),
             reaction_time_min=first.get("reaction_time_min", ""),
@@ -603,6 +635,8 @@ def sync_manifest_to_db(manifest: pd.DataFrame) -> None:
         )
     for _, row in manifest.iterrows():
         sample_id = str(row["sample_id"])
+        group_id = normalize_group_id(row.get("group_id", ""))
+        strip_uid = str(row.get("strip_uid", "") or "").strip() or strip_uid_for(row["date"], group_id, row["set_id"], row["strip_id"])
         crop = crop_by_sample.get(sample_id, {})
         crop_box = {
             "x": crop.get("x", ""),
@@ -617,7 +651,11 @@ def sync_manifest_to_db(manifest: pd.DataFrame) -> None:
         db_save_tube(
             DB_PATH,
             sample_id=sample_id,
-            strip_id=db_strip_id(row["date"], row["set_id"], row["strip_id"]),
+            strip_uid=db_strip_id(row["date"], row["set_id"], row["strip_id"], group_id=group_id, strip_uid=strip_uid),
+            strip_id=str(row.get("strip_id", "")),
+            date=str(row.get("date", "")),
+            group_id=group_id,
+            set_id=str(row.get("set_id", "")),
             tube_position=int(row["tube_position"]),
             crop_image_path=portable_project_file_path(row.get("crop_image_path", ""), CROPS_DIR),
             roi_overlay_path=str(overlay_path) if overlay_path.exists() else "",
@@ -650,7 +688,21 @@ def sync_roi_templates_to_db(templates: pd.DataFrame, *, overrides: bool = False
                 position = 0
             if not position:
                 continue
-            sample_id = sample_id_for(row.get("date", ""), row.get("set_id", ""), row.get("strip_id", ""), position)
+            group_id = normalize_group_id(row.get("group_id", ""))
+            strip_uid = str(row.get("strip_uid", "") or "").strip() or strip_uid_for(
+                row.get("date", ""),
+                group_id,
+                row.get("set_id", ""),
+                row.get("strip_id", ""),
+            )
+            sample_id = sample_id_for(
+                row.get("date", ""),
+                row.get("set_id", ""),
+                row.get("strip_id", ""),
+                position,
+                group_id=group_id,
+                strip_uid=strip_uid,
+            )
             if not manifest.empty and sample_id not in set(manifest["sample_id"].astype(str)):
                 continue
             db_save_roi_override(
@@ -664,9 +716,25 @@ def sync_roi_templates_to_db(templates: pd.DataFrame, *, overrides: bool = False
                 mask_type=str(row.get("mask_type", "")),
             )
         else:
+            group_id = normalize_group_id(row.get("group_id", ""))
+            strip_uid = str(row.get("strip_uid", "") or "").strip() or strip_uid_for(
+                row.get("date", ""),
+                group_id,
+                row.get("set_id", ""),
+                row.get("strip_id", ""),
+            )
+            strip_key = db_strip_id(
+                row.get("date", ""),
+                row.get("set_id", ""),
+                row.get("strip_id", ""),
+                group_id=group_id,
+                strip_uid=strip_uid,
+            )
             db_save_strip(
                 DB_PATH,
-                strip_id=db_strip_id(row.get("date", ""), row.get("set_id", ""), row.get("strip_id", "")),
+                strip_uid=strip_key,
+                strip_id=str(row.get("strip_id", "")),
+                group_id=group_id,
                 date=row.get("date", ""),
                 set_id=row.get("set_id", ""),
                 project_root=PROJECT_DATA,
@@ -674,7 +742,8 @@ def sync_roi_templates_to_db(templates: pd.DataFrame, *, overrides: bool = False
             db_save_roi_template(
                 DB_PATH,
                 roi_template_id=str(row.get("roi_template_id", "")),
-                strip_id=db_strip_id(row.get("date", ""), row.get("set_id", ""), row.get("strip_id", "")),
+                strip_uid=strip_key,
+                strip_id=str(row.get("strip_id", "")),
                 liquid_roi=roi_rect_dict(row, "liquid"),
                 pellet_roi=roi_rect_dict(row, "pellet"),
                 background_roi=roi_rect_dict(row, "background"),
@@ -714,8 +783,13 @@ def sync_scores_to_db(scores: pd.DataFrame) -> None:
 def _save_selected_features(features: pd.DataFrame, selected_strips: list[str]) -> pd.DataFrame:
     selected = {str(strip) for strip in selected_strips}
     existing = pd.read_csv(FEATURE_CSV) if FEATURE_CSV.exists() else pd.DataFrame()
-    if not existing.empty and "strip_id" in existing.columns:
-        existing = existing[~existing["strip_id"].astype(str).isin(selected)].copy()
+    if not existing.empty:
+        if "strip_uid" in existing.columns:
+            existing = existing[~existing["strip_uid"].astype(str).isin(selected)].copy()
+        elif "strip_id" in existing.columns:
+            existing_options = strip_options_from_frame(existing)
+            uid_map = existing_options.set_index("strip_uid")["strip_uid"].to_dict()
+            existing = filter_by_strip_uids(existing, [uid for uid in uid_map if uid not in selected])
     combined = pd.concat([existing, features], ignore_index=True) if not existing.empty else features.copy()
     FEATURE_CSV.parent.mkdir(parents=True, exist_ok=True)
     combined.to_csv(FEATURE_CSV, index=False)
@@ -753,7 +827,8 @@ def sync_existing_csvs_to_db() -> None:
             feature_columns=report.get("feature_columns", []),
             target_column="target_label",
             validation_method="grouped_cross_validation",
-            group_column=report.get("group_col", "strip_id"),
+            group_column=report.get("group_col", "strip_uid"),
+            selected_strip_uids=report.get("selected_strip_uids", []),
             metrics=report.get("metrics", {}),
             notes="Imported from existing local model files.",
         )
@@ -787,21 +862,29 @@ def hydrate_csv_exports_from_db() -> None:
     except Exception:
         return
 
+    strip_key_column = "strip_uid" if "strip_uid" in strips.columns else "strip_id"
     manifest_by_id = {}
     if not tubes.empty:
-        strip_lookup = strips.set_index("strip_id").to_dict("index") if not strips.empty else {}
+        strip_key_column = "strip_uid" if "strip_uid" in strips.columns and "strip_uid" in tubes.columns else "strip_id"
+        strip_lookup = strips.set_index(strip_key_column).to_dict("index") if not strips.empty else {}
         manifest_rows = []
         crop_rows = []
         for _, tube in tubes.iterrows():
-            strip = strip_lookup.get(tube["strip_id"], {})
-            short_strip_id = strip_id_from_db(tube["strip_id"])
+            tube_strip_uid = str(tube.get("strip_uid", "") or tube.get("strip_id", ""))
+            strip = strip_lookup.get(tube_strip_uid, {})
+            short_strip_id = str(strip.get("display_strip_id", "") or strip.get("strip_id", "") or tube.get("strip_id", ""))
+            if short_strip_id == tube_strip_uid:
+                short_strip_id = strip_id_from_db(short_strip_id)
+            group_id = normalize_group_id(strip.get("group_id", tube.get("group_id", "")))
             raw_path = abs_project_path(strip.get("raw_image_path", ""))
             corrected_path = abs_project_path(strip.get("corrected_image_path", ""))
             crop_path = abs_project_path(tube.get("crop_image_path", ""))
             manifest_rows.append(
                 {
                     "sample_id": tube["sample_id"],
+                    "strip_uid": tube_strip_uid,
                     "date": strip.get("date", ""),
+                    "group_id": group_id,
                     "set_id": strip.get("set_id", ""),
                     "strip_id": short_strip_id,
                     "tube_position": tube.get("tube_position", ""),
@@ -816,7 +899,13 @@ def hydrate_csv_exports_from_db() -> None:
                     "raw_image_path": raw_path,
                     "corrected_image_path": corrected_path,
                     "crop_image_path": crop_path,
-                    "roi_template_id": roi_template_id_for_strip(strip.get("date", ""), strip.get("set_id", ""), short_strip_id),
+                    "roi_template_id": roi_template_id_for_strip(
+                        strip.get("date", ""),
+                        strip.get("set_id", ""),
+                        short_strip_id,
+                        group_id=group_id,
+                        strip_uid=tube_strip_uid,
+                    ),
                 }
             )
             crop_box = {}
@@ -827,7 +916,9 @@ def hydrate_csv_exports_from_db() -> None:
                     crop_box = {}
             crop_rows.append(
                 {
+                    "strip_uid": tube_strip_uid,
                     "date": strip.get("date", ""),
+                    "group_id": group_id,
                     "set_id": strip.get("set_id", ""),
                     "strip_id": short_strip_id,
                     "raw_image_path": raw_path,
@@ -855,8 +946,18 @@ def hydrate_csv_exports_from_db() -> None:
     if not templates.empty and (not ROI_TEMPLATE_PATH.exists() or load_roi_templates(ROI_TEMPLATE_PATH).empty):
         rows = []
         for _, template in templates.iterrows():
-            strip = strips[strips["strip_id"] == template["strip_id"]].iloc[0].to_dict()
-            row = blank_template(strip.get("date", ""), strip.get("set_id", ""), strip_id_from_db(template["strip_id"]))
+            template_strip_uid = str(template.get("strip_uid", "") or template.get("strip_id", ""))
+            matched_strips = strips[strips[strip_key_column].astype(str) == template_strip_uid] if not strips.empty else pd.DataFrame()
+            strip = matched_strips.iloc[0].to_dict() if not matched_strips.empty else {}
+            short_strip_id = str(strip.get("display_strip_id", "") or strip.get("strip_id", "") or template.get("strip_id", ""))
+            group_id = normalize_group_id(strip.get("group_id", ""))
+            row = blank_template(
+                strip.get("date", ""),
+                strip.get("set_id", ""),
+                short_strip_id,
+                group_id=group_id,
+                strip_uid=template_strip_uid,
+            )
             row["roi_template_id"] = template["roi_template_id"]
             for prefix, json_col in [("liquid", "liquid_roi_json"), ("pellet", "pellet_roi_json"), ("background", "background_roi_json")]:
                 if template.get(json_col):
@@ -880,12 +981,21 @@ def hydrate_csv_exports_from_db() -> None:
 
     if not overrides.empty and (not TUBE_ROI_OVERRIDE_PATH.exists() or load_tube_roi_overrides().empty):
         tube_lookup = tubes.set_index("sample_id").to_dict("index") if not tubes.empty else {}
-        strip_lookup = strips.set_index("strip_id").to_dict("index") if not strips.empty else {}
+        strip_lookup = strips.set_index(strip_key_column).to_dict("index") if not strips.empty else {}
         rows = []
         for _, override in overrides.iterrows():
             tube = tube_lookup.get(override["sample_id"], {})
-            strip = strip_lookup.get(tube.get("strip_id", ""), {})
-            row = blank_template(strip.get("date", ""), strip.get("set_id", ""), strip_id_from_db(tube.get("strip_id", "")))
+            tube_strip_uid = str(tube.get("strip_uid", "") or tube.get("strip_id", ""))
+            strip = strip_lookup.get(tube_strip_uid, {})
+            short_strip_id = str(strip.get("display_strip_id", "") or strip.get("strip_id", "") or tube.get("strip_id", ""))
+            group_id = normalize_group_id(strip.get("group_id", tube.get("group_id", "")))
+            row = blank_template(
+                strip.get("date", ""),
+                strip.get("set_id", ""),
+                short_strip_id,
+                group_id=group_id,
+                strip_uid=tube_strip_uid,
+            )
             row["roi_template_id"] = override["override_id"]
             row["tube_position"] = tube.get("tube_position", "")
             row["scope"] = "tube"
@@ -939,6 +1049,8 @@ def load_all_roi_templates() -> pd.DataFrame:
 def roi_template_source_for_row(row: pd.Series | dict) -> tuple[dict | None, str]:
     data = row.to_dict() if isinstance(row, pd.Series) else row
     date_value = data.get("date", "")
+    group_id = str(data.get("group_id", ""))
+    strip_uid = str(data.get("strip_uid", ""))
     set_id = str(data.get("set_id", ""))
     strip_id = str(data.get("strip_id", ""))
     try:
@@ -950,13 +1062,20 @@ def roi_template_source_for_row(row: pd.Series | dict) -> tuple[dict | None, str
     if tube_position:
         tube_template = get_template_by_id(
             overrides,
-            roi_template_id_for_tube(date_value, set_id, strip_id, tube_position),
+            roi_template_id_for_tube(
+                date_value,
+                set_id,
+                strip_id,
+                tube_position,
+                group_id=group_id,
+                strip_uid=strip_uid,
+            ),
         )
         if has_required_rois(tube_template):
             return tube_template, "tube override"
 
     strip_templates = load_roi_templates(ROI_TEMPLATE_PATH)
-    strip_template = get_strip_template(strip_templates, date_value, set_id, strip_id)
+    strip_template = get_strip_template(strip_templates, date_value, set_id, strip_id, group_id=group_id, strip_uid=strip_uid)
     if has_required_rois(strip_template):
         return strip_template, "strip template"
 
@@ -971,7 +1090,7 @@ def project_status() -> dict:
     crop_meta = load_crop_metadata(CROP_METADATA_PATH)
     manifest = load_manifest(MANIFEST_PATH)
     features = pd.read_csv(FEATURE_CSV) if FEATURE_CSV.exists() else pd.DataFrame()
-    registered_strips = 0 if crop_meta.empty else crop_meta[["date", "set_id", "strip_id"]].drop_duplicates().shape[0]
+    registered_strips = 0 if crop_meta.empty else crop_meta[["strip_uid"]].drop_duplicates().shape[0]
     cropped_tubes = 0
     if not crop_meta.empty and "crop_image_path" in crop_meta.columns:
         cropped_tubes = int(crop_meta["crop_image_path"].map(is_existing_path).sum())
@@ -1004,12 +1123,26 @@ def project_status() -> dict:
             if position:
                 template = get_template_by_id(
                     tube_overrides,
-                    roi_template_id_for_tube(data.get("date", ""), data.get("set_id", ""), data.get("strip_id", ""), position),
+                    roi_template_id_for_tube(
+                        data.get("date", ""),
+                        data.get("set_id", ""),
+                        data.get("strip_id", ""),
+                        position,
+                        group_id=data.get("group_id", ""),
+                        strip_uid=data.get("strip_uid", ""),
+                    ),
                 )
             if not has_required_rois(template):
                 template = get_template_by_id(strip_templates, str(data.get("roi_template_id", "")))
             if not has_required_rois(template):
-                template = get_strip_template(strip_templates, data.get("date", ""), data.get("set_id", ""), data.get("strip_id", ""))
+                template = get_strip_template(
+                    strip_templates,
+                    data.get("date", ""),
+                    data.get("set_id", ""),
+                    data.get("strip_id", ""),
+                    group_id=data.get("group_id", ""),
+                    strip_uid=data.get("strip_uid", ""),
+                )
             if not has_required_rois(template):
                 template = get_effective_template(all_templates, data)
             if has_required_rois(template):
@@ -1026,24 +1159,24 @@ def project_status() -> dict:
     }
 
 
-def strip_prefix(date_value, set_id: str, strip_id: str) -> str:
-    return f"{date_token(date_value)}_{set_id}_{strip_id}"
+def strip_prefix(date_value, group_id: str, set_id: str, strip_id: str, strip_uid: str = "") -> str:
+    return str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
 
 
-def raw_image_path(date_value, set_id: str, strip_id: str) -> Path:
-    return RAW_DIR / f"{strip_prefix(date_value, set_id, strip_id)}_raw.jpg"
+def raw_image_path(date_value, group_id: str, set_id: str, strip_id: str, strip_uid: str = "") -> Path:
+    return RAW_DIR / f"{strip_prefix(date_value, group_id, set_id, strip_id, strip_uid)}_raw.jpg"
 
 
-def corrected_image_path(date_value, set_id: str, strip_id: str) -> Path:
-    return CORRECTED_DIR / f"{strip_prefix(date_value, set_id, strip_id)}_corrected.jpg"
+def corrected_image_path(date_value, group_id: str, set_id: str, strip_id: str, strip_uid: str = "") -> Path:
+    return CORRECTED_DIR / f"{strip_prefix(date_value, group_id, set_id, strip_id, strip_uid)}_corrected.jpg"
 
 
-def overlay_image_path(date_value, set_id: str, strip_id: str) -> Path:
-    return OVERLAY_DIR / f"{strip_prefix(date_value, set_id, strip_id)}_overlay.jpg"
+def overlay_image_path(date_value, group_id: str, set_id: str, strip_id: str, strip_uid: str = "") -> Path:
+    return OVERLAY_DIR / f"{strip_prefix(date_value, group_id, set_id, strip_id, strip_uid)}_overlay.jpg"
 
 
-def save_uploaded_image(uploaded_file, date_value, set_id: str, strip_id: str) -> Path:
-    path = raw_image_path(date_value, set_id, strip_id)
+def save_uploaded_image(uploaded_file, date_value, group_id: str, set_id: str, strip_id: str, strip_uid: str = "") -> Path:
+    path = raw_image_path(date_value, group_id, set_id, strip_id, strip_uid)
     image = Image.open(uploaded_file).convert("RGB")
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path, format="JPEG", quality=95)
@@ -1054,18 +1187,14 @@ def upsert_crop_metadata(rows_df: pd.DataFrame) -> pd.DataFrame:
     existing = load_crop_metadata(CROP_METADATA_PATH)
     if rows_df.empty:
         return existing
-    key_cols = ["date", "set_id", "strip_id"]
+    key_cols = ["strip_uid"]
     first = rows_df.iloc[0]
-    mask = (
-        (existing["date"].astype(str) == str(first["date"]))
-        & (existing["set_id"].astype(str) == str(first["set_id"]))
-        & (existing["strip_id"].astype(str) == str(first["strip_id"]))
-    )
+    mask = existing["strip_uid"].astype(str) == str(first["strip_uid"])
     combined = pd.concat([existing.loc[~mask], rows_df], ignore_index=True)
     for column in CROP_METADATA_COLUMNS:
         if column not in combined.columns:
             combined[column] = ""
-    combined = combined[CROP_METADATA_COLUMNS].sort_values(key_cols + ["tube_position"])
+    combined = combined[CROP_METADATA_COLUMNS].sort_values(["date", "group_id", "set_id", "strip_id", "tube_position"])
     save_crop_metadata(combined, CROP_METADATA_PATH)
     sync_crop_metadata_to_db(combined)
     return combined
@@ -1074,13 +1203,54 @@ def upsert_crop_metadata(rows_df: pd.DataFrame) -> pd.DataFrame:
 def strip_options_from_crop_metadata() -> pd.DataFrame:
     crop_meta = load_crop_metadata(CROP_METADATA_PATH)
     if crop_meta.empty:
-        return pd.DataFrame(columns=["date", "set_id", "strip_id", "label"])
-    strips = crop_meta[["date", "set_id", "strip_id"]].drop_duplicates().copy()
-    strips["label"] = strips.apply(lambda r: f"{r['date']} | {r['set_id']} | {r['strip_id']}", axis=1)
-    return strips.sort_values(["date", "set_id", "strip_id"]).reset_index(drop=True)
+        return pd.DataFrame(columns=["strip_uid", "date", "group_id", "set_id", "strip_id", "label"])
+    strips = crop_meta[["strip_uid", "date", "group_id", "set_id", "strip_id"]].drop_duplicates().copy()
+    strips["label"] = strips.apply(strip_display_label, axis=1)
+    return strips.sort_values(["date", "group_id", "set_id", "strip_id", "strip_uid"]).reset_index(drop=True)
 
 
-def select_registered_strip(label: str = "Registered strip") -> tuple[str, str, str] | None:
+def strip_options_from_frame(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=["strip_uid", "date", "group_id", "set_id", "strip_id", "label"])
+    output = df.copy()
+    for column in ["date", "group_id", "set_id", "strip_id"]:
+        if column not in output.columns:
+            output[column] = ""
+    if "strip_uid" not in output.columns:
+        output["strip_uid"] = ""
+    for idx, row in output.iterrows():
+        group_id = normalize_group_id(row.get("group_id", ""))
+        strip_uid = str(row.get("strip_uid", "") or "").strip() or strip_uid_for(
+            row.get("date", "unknown_date"),
+            group_id,
+            row.get("set_id", "default_set"),
+            row.get("strip_id", "strip"),
+        )
+        output.at[idx, "group_id"] = group_id
+        output.at[idx, "strip_uid"] = strip_uid
+    strips = output[["strip_uid", "date", "group_id", "set_id", "strip_id"]].drop_duplicates().copy()
+    strips["label"] = strips.apply(strip_display_label, axis=1)
+    return strips.sort_values(["date", "group_id", "set_id", "strip_id", "strip_uid"]).reset_index(drop=True)
+
+
+def filter_by_strip_uids(df: pd.DataFrame, selected_strip_uids: list[str]) -> pd.DataFrame:
+    if df.empty or not selected_strip_uids:
+        return df.iloc[0:0].copy()
+    selected = {str(value) for value in selected_strip_uids}
+    if "strip_uid" in df.columns:
+        return df[df["strip_uid"].astype(str).isin(selected)].copy()
+    fallback = df.copy()
+    for column in ["date", "group_id", "set_id", "strip_id"]:
+        if column not in fallback.columns:
+            fallback[column] = ""
+    fallback["_strip_uid_fallback"] = fallback.apply(
+        lambda row: strip_uid_for(row.get("date", ""), row.get("group_id", ""), row.get("set_id", ""), row.get("strip_id", "")),
+        axis=1,
+    )
+    return fallback[fallback["_strip_uid_fallback"].astype(str).isin(selected)].drop(columns=["_strip_uid_fallback"]).copy()
+
+
+def select_registered_strip(label: str = "Registered strip") -> dict | None:
     strips = strip_options_from_crop_metadata()
     if strips.empty:
         st.info("No registered strips yet. Start on Upload / Register Strip.")
@@ -1089,35 +1259,47 @@ def select_registered_strip(label: str = "Registered strip") -> tuple[str, str, 
     default_index = 0
     current = st.session_state.get("current_strip")
     if current:
-        current_label = f"{current['date']} | {current['set_id']} | {current['strip_id']}"
+        current_label = strip_display_label(current)
         if current_label in labels:
             default_index = labels.index(current_label)
     selected = st.selectbox(label, labels, index=default_index)
     row = strips.loc[strips["label"] == selected].iloc[0]
-    return str(row["date"]), str(row["set_id"]), str(row["strip_id"])
+    return {
+        "strip_uid": str(row["strip_uid"]),
+        "date": str(row["date"]),
+        "group_id": str(row["group_id"]),
+        "set_id": str(row["set_id"]),
+        "strip_id": str(row["strip_id"]),
+    }
 
 
-def crop_rows_for_strip(date_value: str, set_id: str, strip_id: str) -> pd.DataFrame:
+def crop_rows_for_strip(date_value: str = "", set_id: str = "", strip_id: str = "", strip_uid: str = "") -> pd.DataFrame:
     crop_meta = load_crop_metadata(CROP_METADATA_PATH)
     if crop_meta.empty:
         return pd.DataFrame(columns=CROP_METADATA_COLUMNS)
-    mask = (
-        (crop_meta["date"].astype(str) == str(date_value))
-        & (crop_meta["set_id"].astype(str) == str(set_id))
-        & (crop_meta["strip_id"].astype(str) == str(strip_id))
-    )
+    if strip_uid:
+        mask = crop_meta["strip_uid"].astype(str) == str(strip_uid)
+    else:
+        mask = (
+            (crop_meta["date"].astype(str) == str(date_value))
+            & (crop_meta["set_id"].astype(str) == str(set_id))
+            & (crop_meta["strip_id"].astype(str) == str(strip_id))
+        )
     return crop_meta.loc[mask].sort_values("tube_position").reset_index(drop=True)
 
 
-def manifest_rows_for_strip(date_value: str, set_id: str, strip_id: str) -> pd.DataFrame:
+def manifest_rows_for_strip(date_value: str = "", set_id: str = "", strip_id: str = "", strip_uid: str = "") -> pd.DataFrame:
     manifest = load_manifest(MANIFEST_PATH)
     if manifest.empty:
         return pd.DataFrame(columns=MANIFEST_COLUMNS)
-    mask = (
-        (manifest["date"].astype(str) == str(date_value))
-        & (manifest["set_id"].astype(str) == str(set_id))
-        & (manifest["strip_id"].astype(str) == str(strip_id))
-    )
+    if strip_uid:
+        mask = manifest["strip_uid"].astype(str) == str(strip_uid)
+    else:
+        mask = (
+            (manifest["date"].astype(str) == str(date_value))
+            & (manifest["set_id"].astype(str) == str(set_id))
+            & (manifest["strip_id"].astype(str) == str(strip_id))
+        )
     return manifest.loc[mask].sort_values("tube_position").reset_index(drop=True)
 
 
@@ -1141,15 +1323,25 @@ def save_initial_manifest_from_crops(crop_rows: pd.DataFrame) -> None:
     rows = []
     for _, row in crop_rows.iterrows():
         position = int(row["tube_position"])
-        sample_id = sample_id_for(row["date"], row["set_id"], row["strip_id"], position)
+        group_id = normalize_group_id(row.get("group_id", ""))
+        strip_uid = str(row.get("strip_uid", "") or "").strip() or strip_uid_for(row["date"], group_id, row["set_id"], row["strip_id"])
+        sample_id = sample_id_for(row["date"], row["set_id"], row["strip_id"], position, group_id=group_id, strip_uid=strip_uid)
         old = existing.get(sample_id, {})
         exclude = str(row.get("exclude", "")).lower() in {"true", "1", "yes"}
         old_role = old.get("role", "Clinical Sample")
         role = "Exclude" if exclude else ("Clinical Sample" if old_role == "Exclude" else old_role)
-        roi_template_id = old.get("roi_template_id") or roi_template_id_for_strip(row["date"], row["set_id"], row["strip_id"])
+        roi_template_id = old.get("roi_template_id") or roi_template_id_for_strip(
+            row["date"],
+            row["set_id"],
+            row["strip_id"],
+            group_id=group_id,
+            strip_uid=strip_uid,
+        )
         rows.append(
             build_manifest_row(
+                strip_uid=strip_uid,
                 date=row["date"],
+                group_id=group_id,
                 set_id=row["set_id"],
                 strip_id=row["strip_id"],
                 tube_position=position,
@@ -1177,15 +1369,19 @@ def update_manifest_roi_template_ids(
     strip_id: str,
     roi_template_id: str,
     tube_position: int | None = None,
+    strip_uid: str = "",
 ) -> None:
     manifest = load_manifest(MANIFEST_PATH)
     if manifest.empty:
         return
-    mask = (
-        (manifest["date"].astype(str) == str(date_value))
-        & (manifest["set_id"].astype(str) == str(set_id))
-        & (manifest["strip_id"].astype(str) == str(strip_id))
-    )
+    if strip_uid:
+        mask = manifest["strip_uid"].astype(str) == str(strip_uid)
+    else:
+        mask = (
+            (manifest["date"].astype(str) == str(date_value))
+            & (manifest["set_id"].astype(str) == str(set_id))
+            & (manifest["strip_id"].astype(str) == str(strip_id))
+        )
     if tube_position is not None:
         mask = mask & (manifest["tube_position"].astype(int) == int(tube_position))
     manifest.loc[mask, "roi_template_id"] = roi_template_id
@@ -1205,10 +1401,25 @@ def save_color_correction_record(record: dict) -> None:
     updated = pd.concat([existing, pd.DataFrame([record])[COLOR_CORRECTION_COLUMNS]], ignore_index=True)
     COLOR_CORRECTION_PATH.parent.mkdir(parents=True, exist_ok=True)
     updated[COLOR_CORRECTION_COLUMNS].to_csv(COLOR_CORRECTION_PATH, index=False)
-    strip_key = db_strip_id(record.get("date", ""), record.get("set_id", ""), record.get("strip_id", ""))
+    group_id = normalize_group_id(record.get("group_id", ""))
+    strip_uid = str(record.get("strip_uid", "") or "").strip() or strip_uid_for(
+        record.get("date", ""),
+        group_id,
+        record.get("set_id", ""),
+        record.get("strip_id", ""),
+    )
+    strip_key = db_strip_id(
+        record.get("date", ""),
+        record.get("set_id", ""),
+        record.get("strip_id", ""),
+        group_id=group_id,
+        strip_uid=strip_uid,
+    )
     db_save_strip(
         DB_PATH,
-        strip_id=strip_key,
+        strip_uid=strip_key,
+        strip_id=str(record.get("strip_id", "")),
+        group_id=group_id,
         date=record.get("date", ""),
         set_id=record.get("set_id", ""),
         raw_image_path=portable_project_file_path(record.get("raw_image_path", ""), RAW_DIR),
@@ -1230,7 +1441,8 @@ def save_color_correction_record(record: dict) -> None:
                 record[json_key] = record[record_key]
     db_save_color_correction(
         DB_PATH,
-        strip_id=strip_key,
+        strip_uid=strip_key,
+        strip_id=str(record.get("strip_id", "")),
         mode=record.get("correction_mode", ""),
         reference_roi=record.get("reference_roi", ""),
         measured_rgb_before=record.get("measured_rgb_before", ""),
@@ -1350,6 +1562,8 @@ def update_strip_after_color_choice(
         date_token(updated.iloc[0]["date"]),
         str(updated.iloc[0]["set_id"]),
         str(updated.iloc[0]["strip_id"]),
+        group_id=str(updated.iloc[0].get("group_id", "")),
+        strip_uid=str(updated.iloc[0].get("strip_uid", "")),
         margin_px=margin_px,
     )
     upsert_crop_metadata(cropped[CROP_METADATA_COLUMNS])
@@ -1363,11 +1577,16 @@ def apply_manual_color_correction_to_strip(
     strip_id: str,
     roi_frac: tuple[float, float, float, float],
     target_rgb: tuple[int, int, int],
+    group_id: str = "",
+    strip_uid: str = "",
     margin_px: int = 8,
 ) -> tuple[dict, list[str]]:
-    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id)
+    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     if crop_rows.empty:
         raise ValueError(f"No crop metadata found for {date_value} | {set_id} | {strip_id}.")
+    first = crop_rows.iloc[0]
+    group_id = str(first.get("group_id", group_id))
+    strip_uid = str(first.get("strip_uid", strip_uid))
     raw_path = Path(str(crop_rows.iloc[0].get("raw_image_path", "")))
     if not raw_path.exists():
         raise FileNotFoundError(f"Raw image not found: {raw_path}")
@@ -1375,7 +1594,7 @@ def apply_manual_color_correction_to_strip(
     image_rgb = read_rgb(raw_path)
     before_stats = roi_rgb_stats(image_rgb, roi_frac)
     corrected_rgb, gains = apply_manual_channel_correction(image_rgb, before_stats["mean"], target_rgb)
-    output_path = corrected_image_path(date_value, set_id, strip_id)
+    output_path = corrected_image_path(date_value, group_id, set_id, strip_id, strip_uid)
     write_rgb(output_path, corrected_rgb)
     after_stats = roi_rgb_stats(corrected_rgb, roi_frac)
     roi_payload = reference_roi_payload(roi_frac, image_rgb.shape[:2])
@@ -1387,10 +1606,12 @@ def apply_manual_color_correction_to_strip(
         roi_payload,
         margin_px=margin_px,
     )
-    draw_tube_overlay(output_path, cropped.to_dict("records"), overlay_image_path(date_value, set_id, strip_id))
+    draw_tube_overlay(output_path, cropped.to_dict("records"), overlay_image_path(date_value, group_id, set_id, strip_id, strip_uid))
 
     record = {
+        "strip_uid": str(strip_uid),
         "date": str(date_value),
+        "group_id": str(group_id),
         "set_id": str(set_id),
         "strip_id": str(strip_id),
         "raw_image_path": str(raw_path),
@@ -1421,16 +1642,21 @@ def use_raw_image_for_strip(
     set_id: str,
     strip_id: str,
     correction_mode: str,
+    group_id: str = "",
+    strip_uid: str = "",
     remove_corrected_file: bool = False,
     margin_px: int = 8,
 ) -> None:
-    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id)
+    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     if crop_rows.empty:
         return
+    first = crop_rows.iloc[0]
+    group_id = str(first.get("group_id", group_id))
+    strip_uid = str(first.get("strip_uid", strip_uid))
     raw_path = Path(str(crop_rows.iloc[0].get("raw_image_path", "")))
     if not raw_path.exists():
         raise FileNotFoundError(f"Raw image not found: {raw_path}")
-    old_corrected_path = corrected_image_path(date_value, set_id, strip_id)
+    old_corrected_path = corrected_image_path(date_value, group_id, set_id, strip_id, strip_uid)
     if remove_corrected_file and old_corrected_path.exists() and old_corrected_path.resolve() != raw_path.resolve():
         old_corrected_path.unlink()
     cropped = update_strip_after_color_choice(
@@ -1441,10 +1667,12 @@ def use_raw_image_for_strip(
         "",
         margin_px=margin_px,
     )
-    draw_tube_overlay(raw_path, cropped.to_dict("records"), overlay_image_path(date_value, set_id, strip_id))
+    draw_tube_overlay(raw_path, cropped.to_dict("records"), overlay_image_path(date_value, group_id, set_id, strip_id, strip_uid))
     save_color_correction_record(
         {
+            "strip_uid": str(strip_uid),
             "date": str(date_value),
+            "group_id": str(group_id),
             "set_id": str(set_id),
             "strip_id": str(strip_id),
             "raw_image_path": str(raw_path),
@@ -1504,19 +1732,32 @@ def _template_for_editor(
     strip_id: str,
     crop_image_path: str,
     tube_position: int | None = None,
+    group_id: str = "",
+    strip_uid: str = "",
 ) -> dict:
+    group_id = normalize_group_id(group_id)
+    strip_uid = str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
     if tube_position is None:
-        existing = get_strip_template(templates, date_value, set_id, strip_id)
-        return existing or blank_template(date_value, set_id, strip_id, crop_image_path)
+        existing = get_strip_template(templates, date_value, set_id, strip_id, group_id=group_id, strip_uid=strip_uid)
+        return existing or blank_template(date_value, set_id, strip_id, crop_image_path, group_id=group_id, strip_uid=strip_uid)
 
-    template_id = roi_template_id_for_tube(date_value, set_id, strip_id, tube_position)
+    template_id = roi_template_id_for_tube(date_value, set_id, strip_id, tube_position, group_id=group_id, strip_uid=strip_uid)
     matched = templates[templates["roi_template_id"].astype(str) == template_id]
     if not matched.empty:
         return matched.iloc[-1].to_dict()
     base_templates = load_roi_templates(ROI_TEMPLATE_PATH)
-    base = get_strip_template(base_templates, date_value, set_id, strip_id) or blank_template(date_value, set_id, strip_id, crop_image_path)
+    base = get_strip_template(base_templates, date_value, set_id, strip_id, group_id=group_id, strip_uid=strip_uid) or blank_template(
+        date_value,
+        set_id,
+        strip_id,
+        crop_image_path,
+        group_id=group_id,
+        strip_uid=strip_uid,
+    )
     override = dict(base)
     override["roi_template_id"] = template_id
+    override["strip_uid"] = strip_uid
+    override["group_id"] = group_id
     override["tube_position"] = int(tube_position)
     override["scope"] = "tube"
     override["source_crop_image_path"] = crop_image_path
@@ -1603,42 +1844,57 @@ def roi_template_editor(
     set_id: str,
     strip_id: str,
     crop_rows: pd.DataFrame,
+    group_id: str = "",
+    strip_uid: str = "",
 ) -> None:
     crop_rows = crop_rows[crop_rows["crop_image_path"].map(is_existing_path)]
     if crop_rows.empty:
         return
+    first = crop_rows.iloc[0]
+    group_id = normalize_group_id(first.get("group_id", group_id))
+    strip_uid = str(first.get("strip_uid", strip_uid) or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
 
     st.subheader("ROI Template")
     st.caption("Draw Liquid and Pellet ROIs with the mouse. The strip template is applied to every tube unless a tube-specific override is saved.")
     templates = load_roi_templates(ROI_TEMPLATE_PATH)
     representative = crop_rows.iloc[0]
     representative_path = str(representative["crop_image_path"])
-    template = _template_for_editor(templates, date_value, set_id, strip_id, representative_path)
+    template = _template_for_editor(
+        templates,
+        date_value,
+        set_id,
+        strip_id,
+        representative_path,
+        group_id=group_id,
+        strip_uid=strip_uid,
+    )
 
     st.markdown("**Strip-Level ROI Template**")
     roi_choice = st.radio(
         "ROI to draw",
         ["Liquid ROI", "Pellet ROI", "Background ROI"],
         horizontal=True,
-        key=f"strip_roi_choice_{date_value}_{set_id}_{strip_id}",
+        key=f"strip_roi_choice_{strip_uid}",
     )
     updated_template, saved = _roi_editor_canvas(
         representative_path,
         roi_choice,
         template,
-        key=f"strip_roi_canvas_{date_value}_{set_id}_{strip_id}_{roi_choice}",
+        key=f"strip_roi_canvas_{strip_uid}_{roi_choice}",
     )
     mask_template, mask_saved = _tube_body_mask_editor(
         representative_path,
         updated_template,
-        key=f"strip_tube_mask_{date_value}_{set_id}_{strip_id}",
+        key=f"strip_tube_mask_{strip_uid}",
         title="Strip-level conical tube body mask",
     )
     if mask_saved:
         updated_template = mask_template
         saved = True
     if saved:
+        updated_template["strip_uid"] = strip_uid
         updated_template["date"] = date_value
+        updated_template["group_id"] = group_id
         updated_template["set_id"] = set_id
         updated_template["strip_id"] = strip_id
         updated_template["tube_position"] = ""
@@ -1647,15 +1903,22 @@ def roi_template_editor(
         templates = upsert_template(templates, updated_template)
         save_roi_templates(templates, ROI_TEMPLATE_PATH)
         sync_roi_templates_to_db(templates, overrides=False)
-        update_manifest_roi_template_ids(date_value, set_id, strip_id, updated_template["roi_template_id"])
+        update_manifest_roi_template_ids(date_value, set_id, strip_id, updated_template["roi_template_id"], strip_uid=strip_uid)
         st.success(f"Saved strip ROI template {updated_template['roi_template_id']}.")
         template = updated_template
 
-    latest_template = get_strip_template(load_roi_templates(ROI_TEMPLATE_PATH), date_value, set_id, strip_id) or template
+    latest_template = get_strip_template(
+        load_roi_templates(ROI_TEMPLATE_PATH),
+        date_value,
+        set_id,
+        strip_id,
+        group_id=group_id,
+        strip_uid=strip_uid,
+    ) or template
     if template_to_tube_body_mask_spec(latest_template) is None:
         st.warning("No tube body mask is defined. Feature extraction will use rectangular ROIs and may include outside-tube background near the conical tip.")
     if has_required_rois(latest_template):
-        preview_path = ROI_QC_DIR / f"{roi_template_id_for_strip(date_value, set_id, strip_id)}_preview.png"
+        preview_path = ROI_QC_DIR / f"{roi_template_id_for_strip(date_value, set_id, strip_id, group_id=group_id, strip_uid=strip_uid)}_preview.png"
         st.image(
             save_roi_overlay_for_template(representative_path, latest_template, preview_path),
             caption="Current strip ROI template overlay",
@@ -1668,7 +1931,7 @@ def roi_template_editor(
         selected_position = st.selectbox(
             "Tube to override",
             [int(v) for v in crop_rows["tube_position"].tolist()],
-            key=f"override_tube_{date_value}_{set_id}_{strip_id}",
+            key=f"override_tube_{strip_uid}",
         )
         selected_row = crop_rows[crop_rows["tube_position"].astype(int) == int(selected_position)].iloc[0]
         selected_crop = str(selected_row["crop_image_path"])
@@ -1680,28 +1943,32 @@ def roi_template_editor(
             strip_id,
             selected_crop,
             tube_position=int(selected_position),
+            group_id=group_id,
+            strip_uid=strip_uid,
         )
         override_choice = st.radio(
             "Override ROI to draw",
             ["Liquid ROI", "Pellet ROI", "Background ROI"],
             horizontal=True,
-            key=f"override_roi_choice_{date_value}_{set_id}_{strip_id}_{selected_position}",
+            key=f"override_roi_choice_{strip_uid}_{selected_position}",
         )
         override_template, override_saved = _roi_editor_canvas(
             selected_crop,
             override_choice,
             override_template,
-            key=f"override_roi_canvas_{date_value}_{set_id}_{strip_id}_{selected_position}_{override_choice}",
+            key=f"override_roi_canvas_{strip_uid}_{selected_position}_{override_choice}",
         )
         override_template, override_mask_saved = _tube_body_mask_editor(
             selected_crop,
             override_template,
-            key=f"override_tube_mask_{date_value}_{set_id}_{strip_id}_{selected_position}",
+            key=f"override_tube_mask_{strip_uid}_{selected_position}",
             title="Tube-specific conical mask override",
         )
         override_saved = override_saved or override_mask_saved
         if override_saved:
+            override_template["strip_uid"] = strip_uid
             override_template["date"] = date_value
+            override_template["group_id"] = group_id
             override_template["set_id"] = set_id
             override_template["strip_id"] = strip_id
             override_template["tube_position"] = int(selected_position)
@@ -1716,14 +1983,17 @@ def roi_template_editor(
                 strip_id,
                 override_template["roi_template_id"],
                 tube_position=int(selected_position),
+                strip_uid=strip_uid,
             )
             st.success(f"Saved ROI override for tube {selected_position}.")
 
 
 def register_strip_ui(prefix: str = "register", prediction_defaults: bool = False) -> dict | None:
-    col_a, col_b, col_c, col_d = st.columns([1.1, 1, 1, 1])
+    col_a, col_group, col_b, col_c, col_d = st.columns([1.1, 1, 1, 1, 1])
     with col_a:
         date_value = st.date_input("Date", value=date.today(), key=f"{prefix}_date")
+    with col_group:
+        group_id = clean_token(st.text_input("group_id", value="group01", key=f"{prefix}_group"), "group01")
     with col_b:
         set_id = clean_token(st.text_input("set_id", value="set01", key=f"{prefix}_set"), "set01")
     with col_c:
@@ -1750,15 +2020,16 @@ def register_strip_ui(prefix: str = "register", prediction_defaults: bool = Fals
         return None
 
     if st.button("Run reference correction and tube detection", type="primary", key=f"{prefix}_run"):
-        raw_path = save_uploaded_image(uploaded, date_value, set_id, strip_id)
+        strip_uid = strip_uid_for(date_value, group_id, set_id, strip_id)
+        raw_path = save_uploaded_image(uploaded, date_value, group_id, set_id, strip_id, strip_uid)
         correction = correct_image_with_reference(
             raw_path,
-            corrected_image_path(date_value, set_id, strip_id),
+            corrected_image_path(date_value, group_id, set_id, strip_id, strip_uid),
             reference_expected=reference_expected,
             target_gray=(target_r, target_g, target_b),
         )
         boxes, warnings = detect_tube_boxes(correction.image_path, expected_count=8)
-        overlay_path = draw_tube_overlay(correction.image_path, boxes, overlay_image_path(date_value, set_id, strip_id))
+        overlay_path = draw_tube_overlay(correction.image_path, boxes, overlay_image_path(date_value, group_id, set_id, strip_id, strip_uid))
 
         boxes_df = boxes_to_dataframe(boxes)
         boxes_df.insert(0, "reference_roi", reference_roi_to_text(correction.reference_roi))
@@ -1768,16 +2039,18 @@ def register_strip_ui(prefix: str = "register", prediction_defaults: bool = Fals
         boxes_df.insert(0, "raw_image_path", str(raw_path))
         boxes_df.insert(0, "strip_id", strip_id)
         boxes_df.insert(0, "set_id", set_id)
+        boxes_df.insert(0, "group_id", group_id)
         boxes_df.insert(0, "date", str(date_value))
+        boxes_df.insert(0, "strip_uid", strip_uid)
         boxes_df["crop_image_path"] = ""
         upsert_crop_metadata(boxes_df)
 
-        st.session_state.current_strip = {"date": str(date_value), "set_id": set_id, "strip_id": strip_id}
+        st.session_state.current_strip = {"strip_uid": strip_uid, "date": str(date_value), "group_id": group_id, "set_id": set_id, "strip_id": strip_id}
         st.success(correction.message)
         for warning in warnings:
             st.warning(warning)
         st.image(str(overlay_path), caption="Detected tube boxes", use_container_width=True)
-        return {"date": str(date_value), "set_id": set_id, "strip_id": strip_id}
+        return {"strip_uid": strip_uid, "date": str(date_value), "group_id": group_id, "set_id": set_id, "strip_id": strip_id}
     return None
 
 
@@ -1825,6 +2098,8 @@ def color_brightness_correction_section(
     set_id: str,
     strip_id: str,
     crop_rows: pd.DataFrame,
+    group_id: str = "",
+    strip_uid: str = "",
 ) -> None:
     st.subheader("Color / Brightness Correction")
     st.caption(
@@ -1834,6 +2109,9 @@ def color_brightness_correction_section(
     if crop_rows.empty:
         st.info("Register the strip before applying color correction.")
         return
+    first = crop_rows.iloc[0]
+    group_id = normalize_group_id(first.get("group_id", group_id))
+    strip_uid = str(first.get("strip_uid", strip_uid) or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
 
     raw_path = Path(str(crop_rows.iloc[0].get("raw_image_path", "")))
     current_path = image_path_from_crop_rows(crop_rows)
@@ -1863,17 +2141,17 @@ def color_brightness_correction_section(
         height=canvas_height,
         width=canvas_width,
         drawing_mode="rect",
-        key=f"manual_color_canvas_{date_value}_{set_id}_{strip_id}",
+        key=f"manual_color_canvas_{strip_uid}",
     )
     drawn_roi = rect_from_canvas_json(canvas_result.json_data, canvas_width, canvas_height)
 
     with st.expander("Numeric ROI fallback"):
-        use_numeric_roi = st.checkbox("Use numeric x/y/w/h instead of drawn rectangle", key=f"use_numeric_color_roi_{date_value}_{set_id}_{strip_id}")
+        use_numeric_roi = st.checkbox("Use numeric x/y/w/h instead of drawn rectangle", key=f"use_numeric_color_roi_{strip_uid}")
         numeric_cols = st.columns(4)
-        numeric_x = numeric_cols[0].number_input("x", min_value=0, max_value=max(0, image_w - 1), value=0, step=1, key=f"color_roi_x_{date_value}_{set_id}_{strip_id}")
-        numeric_y = numeric_cols[1].number_input("y", min_value=0, max_value=max(0, image_h - 1), value=0, step=1, key=f"color_roi_y_{date_value}_{set_id}_{strip_id}")
-        numeric_w = numeric_cols[2].number_input("w", min_value=1, max_value=image_w, value=min(100, image_w), step=1, key=f"color_roi_w_{date_value}_{set_id}_{strip_id}")
-        numeric_h = numeric_cols[3].number_input("h", min_value=1, max_value=image_h, value=min(100, image_h), step=1, key=f"color_roi_h_{date_value}_{set_id}_{strip_id}")
+        numeric_x = numeric_cols[0].number_input("x", min_value=0, max_value=max(0, image_w - 1), value=0, step=1, key=f"color_roi_x_{strip_uid}")
+        numeric_y = numeric_cols[1].number_input("y", min_value=0, max_value=max(0, image_h - 1), value=0, step=1, key=f"color_roi_y_{strip_uid}")
+        numeric_w = numeric_cols[2].number_input("w", min_value=1, max_value=image_w, value=min(100, image_w), step=1, key=f"color_roi_w_{strip_uid}")
+        numeric_h = numeric_cols[3].number_input("h", min_value=1, max_value=image_h, value=min(100, image_h), step=1, key=f"color_roi_h_{strip_uid}")
 
     if use_numeric_roi:
         roi_frac = roi_pixels_to_fraction(int(numeric_x), int(numeric_y), int(numeric_w), int(numeric_h), raw_rgb.shape[:2])
@@ -1881,9 +2159,9 @@ def color_brightness_correction_section(
         roi_frac = drawn_roi
 
     target_cols = st.columns(3)
-    target_r = target_cols[0].number_input("Target R", min_value=0, max_value=255, value=128, step=1, key=f"manual_target_r_{date_value}_{set_id}_{strip_id}")
-    target_g = target_cols[1].number_input("Target G", min_value=0, max_value=255, value=128, step=1, key=f"manual_target_g_{date_value}_{set_id}_{strip_id}")
-    target_b = target_cols[2].number_input("Target B", min_value=0, max_value=255, value=128, step=1, key=f"manual_target_b_{date_value}_{set_id}_{strip_id}")
+    target_r = target_cols[0].number_input("Target R", min_value=0, max_value=255, value=128, step=1, key=f"manual_target_r_{strip_uid}")
+    target_g = target_cols[1].number_input("Target G", min_value=0, max_value=255, value=128, step=1, key=f"manual_target_g_{strip_uid}")
+    target_b = target_cols[2].number_input("Target B", min_value=0, max_value=255, value=128, step=1, key=f"manual_target_b_{strip_uid}")
     target_rgb = (int(target_r), int(target_g), int(target_b))
 
     preview_payload = None
@@ -1931,17 +2209,40 @@ def color_brightness_correction_section(
     button_cols = st.columns(3)
     apply_disabled = roi_frac is None
     if button_cols[0].button("Apply correction to this strip", type="primary", disabled=apply_disabled):
-        _, warnings = apply_manual_color_correction_to_strip(date_value, set_id, strip_id, roi_frac, target_rgb)
+        _, warnings = apply_manual_color_correction_to_strip(
+            date_value,
+            set_id,
+            strip_id,
+            roi_frac,
+            target_rgb,
+            group_id=group_id,
+            strip_uid=strip_uid,
+        )
         st.success("Manual color correction saved and tube crops regenerated from the corrected image.")
         for warning in warnings:
             st.warning(warning)
         st.rerun()
     if button_cols[1].button("Use raw image without correction"):
-        use_raw_image_for_strip(date_value, set_id, strip_id, correction_mode="use_raw_without_correction")
+        use_raw_image_for_strip(
+            date_value,
+            set_id,
+            strip_id,
+            correction_mode="use_raw_without_correction",
+            group_id=group_id,
+            strip_uid=strip_uid,
+        )
         st.success("Raw image selected for downstream crop review and tube crops regenerated.")
         st.rerun()
     if button_cols[2].button("Reset correction"):
-        use_raw_image_for_strip(date_value, set_id, strip_id, correction_mode="reset_correction", remove_corrected_file=True)
+        use_raw_image_for_strip(
+            date_value,
+            set_id,
+            strip_id,
+            correction_mode="reset_correction",
+            group_id=group_id,
+            strip_uid=strip_uid,
+            remove_corrected_file=True,
+        )
         st.success("Correction reset. Raw image selected and corrected image file removed if it existed.")
         st.rerun()
 
@@ -1953,7 +2254,7 @@ def color_brightness_correction_section(
             "Selected strips",
             labels,
             default=[],
-            key=f"batch_color_correction_{date_value}_{set_id}_{strip_id}",
+            key=f"batch_color_correction_{strip_uid}",
         )
         if st.button("Apply same reference ROI and target RGB to selected strips", disabled=apply_disabled or not selected_labels):
             applied = 0
@@ -1966,6 +2267,8 @@ def color_brightness_correction_section(
                         str(row["strip_id"]),
                         roi_frac,
                         target_rgb,
+                        group_id=str(row.get("group_id", "")),
+                        strip_uid=str(row.get("strip_uid", "")),
                     )
                     applied += 1
                 except Exception as exc:
@@ -1979,15 +2282,19 @@ def page_crop_review() -> None:
     selected = select_registered_strip()
     if not selected:
         return
-    date_value, set_id, strip_id = selected
-    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id)
+    date_value = selected["date"]
+    group_id = selected["group_id"]
+    set_id = selected["set_id"]
+    strip_id = selected["strip_id"]
+    strip_uid = selected["strip_uid"]
+    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     image_path = image_path_from_crop_rows(crop_rows)
     if image_path is None:
         st.error("The registered raw/corrected image could not be found.")
         return
 
-    color_brightness_correction_section(date_value, set_id, strip_id, crop_rows)
-    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id)
+    color_brightness_correction_section(date_value, set_id, strip_id, crop_rows, group_id=group_id, strip_uid=strip_uid)
+    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     image_path = image_path_from_crop_rows(crop_rows)
     if image_path is None:
         st.error("The registered raw/corrected image could not be found after color correction refresh.")
@@ -2005,16 +2312,16 @@ def page_crop_review() -> None:
             "bottom_trim_fraction": st.column_config.NumberColumn("Bottom label trim", min_value=0.0, max_value=0.35, step=0.01),
             "source": st.column_config.TextColumn("Source", disabled=True),
         },
-        key=f"crop_editor_{date_value}_{set_id}_{strip_id}",
+        key=f"crop_editor_{strip_uid}",
     )
 
-    preview_path = draw_tube_overlay(image_path, edited.to_dict("records"), overlay_image_path(date_value, set_id, strip_id))
+    preview_path = draw_tube_overlay(image_path, edited.to_dict("records"), overlay_image_path(date_value, group_id, set_id, strip_id, strip_uid))
     st.image(preview_path, caption="Current crop boxes", use_container_width=True)
 
     margin_px = st.number_input("Crop margin (pixels)", min_value=0, max_value=80, value=8, step=1)
     if st.button("Save crop boxes and crop tubes", type="primary"):
         updated = edited.copy()
-        for column in ["date", "set_id", "strip_id", "raw_image_path", "corrected_image_path", "reaction_time_min", "reference_used", "reference_roi"]:
+        for column in ["strip_uid", "date", "group_id", "set_id", "strip_id", "raw_image_path", "corrected_image_path", "reaction_time_min", "reference_used", "reference_roi"]:
             updated[column] = crop_rows.iloc[0].get(column, "")
         cropped = crop_all_tubes(
             image_path,
@@ -2023,14 +2330,16 @@ def page_crop_review() -> None:
             date_token(date_value),
             set_id,
             strip_id,
+            group_id=group_id,
+            strip_uid=strip_uid,
             margin_px=margin_px,
         )
         upsert_crop_metadata(cropped[CROP_METADATA_COLUMNS])
         save_initial_manifest_from_crops(cropped[CROP_METADATA_COLUMNS])
-        draw_tube_overlay(image_path, cropped.to_dict("records"), overlay_image_path(date_value, set_id, strip_id))
+        draw_tube_overlay(image_path, cropped.to_dict("records"), overlay_image_path(date_value, group_id, set_id, strip_id, strip_uid))
         st.success(f"Saved crop metadata and {len(cropped)} tube crops.")
 
-    refreshed = crop_rows_for_strip(date_value, set_id, strip_id)
+    refreshed = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     crop_paths = [path for path in refreshed.get("crop_image_path", []) if is_existing_path(path)]
     if crop_paths:
         st.subheader("Saved Tube Crops")
@@ -2045,12 +2354,16 @@ def page_roi_editor() -> None:
     selected = select_registered_strip()
     if not selected:
         return
-    date_value, set_id, strip_id = selected
-    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id)
+    date_value = selected["date"]
+    group_id = selected["group_id"]
+    set_id = selected["set_id"]
+    strip_id = selected["strip_id"]
+    strip_uid = selected["strip_uid"]
+    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     if crop_rows.empty or not crop_rows["crop_image_path"].map(is_existing_path).any():
         st.info("Save tube crops on Crop Review before editing ROIs.")
         return
-    roi_template_editor(date_value, set_id, strip_id, crop_rows)
+    roi_template_editor(date_value, set_id, strip_id, crop_rows, group_id=group_id, strip_uid=strip_uid)
 
 
 def roi_overlay_path_for_sample(sample_id: str) -> Path:
@@ -2065,18 +2378,36 @@ def render_tube_roi_override_editor(row: pd.Series | dict, base_template: dict |
         return
 
     date_value = str(data.get("date", ""))
+    group_id = normalize_group_id(data.get("group_id", ""))
     set_id = str(data.get("set_id", ""))
     strip_id = str(data.get("strip_id", ""))
+    strip_uid = str(data.get("strip_uid", "") or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
     position = int(data.get("tube_position", 0))
-    sample_id = str(data.get("sample_id", sample_id_for(date_value, set_id, strip_id, position)))
+    sample_id = str(
+        data.get(
+            "sample_id",
+            sample_id_for(date_value, set_id, strip_id, position, group_id=group_id, strip_uid=strip_uid),
+        )
+    )
 
     overrides = load_tube_roi_overrides()
-    template = _template_for_editor(overrides, date_value, set_id, strip_id, crop_path, tube_position=position)
+    template = _template_for_editor(
+        overrides,
+        date_value,
+        set_id,
+        strip_id,
+        crop_path,
+        tube_position=position,
+        group_id=group_id,
+        strip_uid=strip_uid,
+    )
     if base_template and not has_required_rois(template):
         inherited = dict(base_template)
         inherited.update({key: value for key, value in template.items() if str(value).strip()})
         template = inherited
-        template["roi_template_id"] = roi_template_id_for_tube(date_value, set_id, strip_id, position)
+        template["roi_template_id"] = roi_template_id_for_tube(date_value, set_id, strip_id, position, group_id=group_id, strip_uid=strip_uid)
+        template["strip_uid"] = strip_uid
+        template["group_id"] = group_id
         template["tube_position"] = position
         template["scope"] = "tube"
         template["source_crop_image_path"] = crop_path
@@ -2103,6 +2434,8 @@ def render_tube_roi_override_editor(row: pd.Series | dict, base_template: dict |
     saved = saved or mask_saved
     if saved:
         updated_template["date"] = date_value
+        updated_template["strip_uid"] = strip_uid
+        updated_template["group_id"] = group_id
         updated_template["set_id"] = set_id
         updated_template["strip_id"] = strip_id
         updated_template["tube_position"] = position
@@ -2111,7 +2444,14 @@ def render_tube_roi_override_editor(row: pd.Series | dict, base_template: dict |
         overrides = upsert_template(overrides, updated_template)
         save_roi_templates(overrides, TUBE_ROI_OVERRIDE_PATH)
         sync_roi_templates_to_db(overrides, overrides=True)
-        update_manifest_roi_template_ids(date_value, set_id, strip_id, updated_template["roi_template_id"], tube_position=position)
+        update_manifest_roi_template_ids(
+            date_value,
+            set_id,
+            strip_id,
+            updated_template["roi_template_id"],
+            tube_position=position,
+            strip_uid=strip_uid,
+        )
         if has_required_rois(updated_template):
             save_roi_overlay_for_template(crop_path, updated_template, roi_overlay_path_for_sample(sample_id))
         st.success(f"Saved tube ROI override for pos{position:02d}.")
@@ -2122,15 +2462,19 @@ def page_tube_annotation() -> None:
     selected = select_registered_strip()
     if not selected:
         return
-    date_value, set_id, strip_id = selected
-    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id)
+    date_value = selected["date"]
+    group_id = selected["group_id"]
+    set_id = selected["set_id"]
+    strip_id = selected["strip_id"]
+    strip_uid = selected["strip_uid"]
+    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     if crop_rows.empty or not crop_rows["crop_image_path"].map(is_existing_path).any():
         st.info("Save tube crops on Crop Review before annotating.")
         return
 
     save_initial_manifest_from_crops(crop_rows)
     manifest = load_manifest(MANIFEST_PATH)
-    strip_rows = manifest_rows_for_strip(date_value, set_id, strip_id)
+    strip_rows = manifest_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     rows_to_save = []
 
     for _, row in strip_rows.iterrows():
@@ -2246,7 +2590,7 @@ def page_tube_annotation() -> None:
         save_manifest(upsert_rows(manifest, rows_to_save), MANIFEST_PATH)
         st.success(f"Autosaved annotations to {MANIFEST_PATH}")
         with st.expander("Manifest preview"):
-            st.dataframe(manifest_rows_for_strip(date_value, set_id, strip_id), use_container_width=True)
+            st.dataframe(manifest_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid), use_container_width=True)
 
 
 def page_feature_extraction() -> None:
@@ -2257,9 +2601,12 @@ def page_feature_extraction() -> None:
         return
 
     st.write("Extract interpretable dye-release features from saved Liquid/Pellet ROIs and generate ROI QC overlays.")
-    all_strips = sorted(manifest["strip_id"].dropna().astype(str).unique().tolist()) if "strip_id" in manifest.columns else []
-    selected_strips = st.multiselect("Select strips for feature extraction/scoring", all_strips, default=all_strips)
-    selected_manifest = manifest[manifest["strip_id"].astype(str).isin({str(strip) for strip in selected_strips})].copy() if selected_strips else manifest.iloc[0:0].copy()
+    strip_options = strip_options_from_frame(manifest)
+    label_to_uid = dict(zip(strip_options["label"], strip_options["strip_uid"]))
+    all_labels = strip_options["label"].tolist()
+    selected_labels = st.multiselect("Select strips for feature extraction/scoring", all_labels, default=all_labels)
+    selected_strips = [label_to_uid[label] for label in selected_labels]
+    selected_manifest = filter_by_strip_uids(manifest, selected_strips) if selected_strips else manifest.iloc[0:0].copy()
     st.caption(f"Selected {len(selected_strips)} strip(s), {len(selected_manifest)} tube row(s).")
     missing_rois = missing_roi_template_rows(selected_manifest)
     if not missing_rois.empty:
@@ -2317,11 +2664,23 @@ def load_scoring_table() -> pd.DataFrame:
         features = pd.read_csv(FEATURE_CSV)
         keep = [
             column
-            for column in ["sample_id", "blue_release_score", "bottom_retention_score"]
+            for column in [
+                "sample_id",
+                "strip_uid",
+                "date",
+                "group_id",
+                "set_id",
+                "strip_id",
+                "blue_release_score",
+                "bottom_retention_score",
+            ]
             if column in features.columns
         ]
         if keep:
-            scores = scores.merge(features[keep], on="sample_id", how="left")
+            feature_subset = features[keep].copy()
+            duplicate_columns = [column for column in feature_subset.columns if column != "sample_id" and column in scores.columns]
+            feature_subset = feature_subset.drop(columns=duplicate_columns)
+            scores = scores.merge(feature_subset, on="sample_id", how="left")
     if "blue_release_score" not in scores.columns and "raw_score" in scores.columns:
         scores["blue_release_score"] = scores["raw_score"]
     if "bottom_retention_score" not in scores.columns and "secondary_raw_score" in scores.columns:
@@ -2355,10 +2714,9 @@ def filter_scoring_table(scores: pd.DataFrame, filter_mode: str) -> pd.DataFrame
 
 
 def _score_selection_summary(features: pd.DataFrame, selected_strips: list[str]) -> pd.DataFrame:
-    if features.empty or "strip_id" not in features.columns:
+    if features.empty:
         return pd.DataFrame()
-    selected = {str(strip) for strip in selected_strips}
-    rows = features[features["strip_id"].astype(str).isin(selected)].copy()
+    rows = filter_by_strip_uids(features, selected_strips)
     if "role" in rows.columns:
         rows = rows[rows["role"] != "Exclude"].copy()
     if "qc_status" in rows.columns:
@@ -2393,8 +2751,11 @@ def _save_selected_scores(features: pd.DataFrame, selected_strips: list[str]) ->
     selected_scores = compute_image_scores(features, selected_strip_ids=selected_strips)
     selected = {str(strip) for strip in selected_strips}
     existing = pd.read_csv(SCORE_CSV) if SCORE_CSV.exists() else pd.DataFrame()
-    if not existing.empty and "strip_id" in existing.columns:
-        existing = existing[~existing["strip_id"].astype(str).isin(selected)].copy()
+    if not existing.empty:
+        if "strip_uid" in existing.columns:
+            existing = existing[~existing["strip_uid"].astype(str).isin(selected)].copy()
+        else:
+            existing = filter_by_strip_uids(existing, [uid for uid in strip_options_from_frame(existing)["strip_uid"].tolist() if uid not in selected])
     combined = pd.concat([existing, selected_scores], ignore_index=True) if not existing.empty else selected_scores.copy()
     if combined.empty and len(combined.columns) == 0:
         combined = pd.DataFrame(columns=["sample_id", "strip_id"])
@@ -2403,8 +2764,8 @@ def _save_selected_scores(features: pd.DataFrame, selected_strips: list[str]) ->
 
     selected_sample_ids = selected_scores.get("sample_id", pd.Series(dtype=str)).dropna().astype(str).tolist()
     source_sample_ids = (
-        features[features["strip_id"].astype(str).isin(selected)]["sample_id"].dropna().astype(str).tolist()
-        if "strip_id" in features.columns and "sample_id" in features.columns
+        filter_by_strip_uids(features, selected_strips)["sample_id"].dropna().astype(str).tolist()
+        if "sample_id" in features.columns
         else selected_sample_ids
     )
     _clear_scores_for_sample_ids(source_sample_ids)
@@ -2418,12 +2779,15 @@ def page_scoring() -> None:
         st.info("Run Feature Extraction first to create image features.")
         return
     features = pd.read_csv(FEATURE_CSV)
-    if features.empty or "strip_id" not in features.columns:
+    if features.empty:
         st.info("No scored feature rows are available yet.")
         return
 
-    all_strips = sorted(features["strip_id"].dropna().astype(str).unique().tolist())
-    selected_strips = st.multiselect("Select strips to score", all_strips, default=all_strips)
+    strip_options = strip_options_from_frame(features)
+    label_to_uid = dict(zip(strip_options["label"], strip_options["strip_uid"]))
+    all_labels = strip_options["label"].tolist()
+    selected_labels = st.multiselect("Select strips to score", all_labels, default=all_labels)
+    selected_strips = [label_to_uid[label] for label in selected_labels]
     selected_feature_rows = _score_selection_summary(features, selected_strips)
     counts = _selected_score_counts(selected_feature_rows)
     stat_cols = st.columns(5)
@@ -2434,12 +2798,15 @@ def page_scoring() -> None:
     stat_cols[4].metric("Clinical samples", counts["clinical"])
 
     if selected_strips:
-        for strip, strip_rows in selected_feature_rows.groupby("strip_id", dropna=False):
+        group_key = "strip_uid" if "strip_uid" in selected_feature_rows.columns else "strip_id"
+        for strip, strip_rows in selected_feature_rows.groupby(group_key, dropna=False):
+            label_rows = strip_options[strip_options["strip_uid"].astype(str) == str(strip)]
+            strip_label = label_rows["label"].iloc[0] if not label_rows.empty else str(strip)
             roles = strip_rows.get("role", pd.Series("", index=strip_rows.index)).fillna("").astype(str)
             if not (roles == "NTC").any():
-                st.warning(f"Selected strip `{strip}` has no NTC. NTC-normalized score cannot be calculated reliably.")
+                st.warning(f"Selected strip `{strip_label}` has no NTC. NTC-normalized score cannot be calculated reliably.")
             if not (roles == "Strong Positive Control").any():
-                st.caption(f"Selected strip `{strip}` has no Strong Positive Control. The app will use NTC-delta scoring for that strip.")
+                st.caption(f"Selected strip `{strip_label}` has no Strong Positive Control. The app will use NTC-delta scoring for that strip.")
 
     button_cols = st.columns(3)
     if button_cols[0].button("Score selected strips", type="primary", disabled=not selected_strips):
@@ -2457,8 +2824,8 @@ def page_scoring() -> None:
     if scores.empty:
         st.info("No image scores exist yet. Use the scoring buttons above.")
         return
-    if selected_strips and "strip_id" in scores.columns:
-        scores = scores[scores["strip_id"].astype(str).isin({str(strip) for strip in selected_strips})].copy()
+    if selected_strips:
+        scores = filter_by_strip_uids(scores, selected_strips)
 
     score_options = [
         option
@@ -2553,9 +2920,24 @@ def page_training() -> None:
         st.info("No labeled training rows are available.")
         return
 
-    group_col = st.selectbox("Grouped validation column", ["strip_id", "set_id"], index=0)
+    strip_options = strip_options_from_frame(labeled)
+    label_to_uid = dict(zip(strip_options["label"], strip_options["strip_uid"]))
+    all_strip_labels = strip_options["label"].tolist()
+    selected_strip_labels = st.multiselect(
+        "Training strips",
+        all_strip_labels,
+        default=all_strip_labels,
+        help="The label shows date | group_id | set_id | strip_id. Internally training uses strip_uid.",
+    )
+    selected_strip_uids = [label_to_uid[label] for label in selected_strip_labels]
+    labeled = filter_by_strip_uids(labeled, selected_strip_uids) if selected_strip_uids else labeled.iloc[0:0].copy()
+
+    group_options = [column for column in ["strip_uid", "set_id", "group_id", "date"] if column in labeled.columns]
+    if not group_options:
+        group_options = ["strip_uid"]
+    group_col = st.selectbox("Grouped validation column", group_options, index=0)
     min_groups = st.number_input("Minimum independent groups required", min_value=3, max_value=20, value=3, step=1)
-    ready, messages = training_readiness(table, group_col=group_col, min_groups=int(min_groups), min_per_class=3)
+    ready, messages = training_readiness(labeled, group_col=group_col, min_groups=int(min_groups), min_per_class=3)
     if not ready:
         st.warning("Current dataset is suitable for pipeline testing but not final model training.")
     st.caption("Recommendation: collect about 10 replicate strips or more before treating any model as final.")
@@ -2563,7 +2945,7 @@ def page_training() -> None:
         st.warning(message)
 
     labeled["label"] = labeled.apply(
-        lambda r: f"{r['sample_id']} | role={r['role']} | target={int(r['target_label'])} | group={r[group_col]}",
+        lambda r: f"{r['sample_id']} | role={r['role']} | target={int(r['target_label'])} | group={r.get(group_col, '')}",
         axis=1,
     )
     selected_labels = st.multiselect("Samples to use for training", labeled["label"].tolist(), default=labeled["label"].tolist())
@@ -2589,7 +2971,7 @@ def page_training() -> None:
     train_disabled = not ready or len(selected_sample_ids) == 0 or selected_rows["target_label"].nunique() < 2
     if st.button("Train feature-based ML models", type="primary", disabled=train_disabled):
         report = train_feature_models(
-            table,
+            labeled,
             selected_sample_ids,
             group_col=group_col,
             output_dir=MODEL_DIR,
@@ -2605,6 +2987,7 @@ def page_training() -> None:
             validation_method="grouped_cross_validation",
             group_column=group_col,
             metrics=report.get("metrics", {}),
+            selected_strip_uids=selected_strip_uids,
             notes="Concentration response is not used as the main image-based prediction task.",
         )
         db_save_model_record(
@@ -2704,8 +3087,7 @@ def page_predict_clinical_strip() -> None:
     if source_mode == "Use existing registered strip":
         selected_existing = select_registered_strip("Clinical registered strip")
         if selected_existing:
-            date_value, set_id, strip_id = selected_existing
-            current = {"date": date_value, "set_id": set_id, "strip_id": strip_id}
+            current = selected_existing
             st.session_state.current_strip = current
     else:
         registered = register_strip_ui("predict")
@@ -2714,16 +3096,20 @@ def page_predict_clinical_strip() -> None:
     if not current:
         return
 
-    date_value, set_id, strip_id = current["date"], current["set_id"], current["strip_id"]
-    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id)
+    date_value = current["date"]
+    group_id = current.get("group_id", "default_group")
+    set_id = current["set_id"]
+    strip_id = current["strip_id"]
+    strip_uid = current.get("strip_uid", strip_uid_for(date_value, group_id, set_id, strip_id))
+    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     if crop_rows.empty:
         return
     image_path = image_path_from_crop_rows(crop_rows)
     if image_path is None:
         return
 
-    color_brightness_correction_section(date_value, set_id, strip_id, crop_rows)
-    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id)
+    color_brightness_correction_section(date_value, set_id, strip_id, crop_rows, group_id=group_id, strip_uid=strip_uid)
+    crop_rows = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     image_path = image_path_from_crop_rows(crop_rows)
     if crop_rows.empty or image_path is None:
         return
@@ -2734,22 +3120,32 @@ def page_predict_clinical_strip() -> None:
         editable,
         hide_index=True,
         num_rows="fixed",
-        key=f"predict_crop_editor_{date_value}_{set_id}_{strip_id}",
+        key=f"predict_crop_editor_{strip_uid}",
     )
-    st.image(draw_tube_overlay(image_path, edited.to_dict("records"), overlay_image_path(date_value, set_id, strip_id)), use_container_width=True)
+    st.image(draw_tube_overlay(image_path, edited.to_dict("records"), overlay_image_path(date_value, group_id, set_id, strip_id, strip_uid)), use_container_width=True)
 
     if st.button("Save clinical crop boxes for ROI review"):
         updated = edited.copy()
-        for column in ["date", "set_id", "strip_id", "raw_image_path", "corrected_image_path", "reaction_time_min", "reference_used", "reference_roi"]:
+        for column in ["strip_uid", "date", "group_id", "set_id", "strip_id", "raw_image_path", "corrected_image_path", "reaction_time_min", "reference_used", "reference_roi"]:
             updated[column] = crop_rows.iloc[0].get(column, "")
-        cropped = crop_all_tubes(image_path, updated, CROPS_DIR, date_token(date_value), set_id, strip_id, margin_px=8)
+        cropped = crop_all_tubes(
+            image_path,
+            updated,
+            CROPS_DIR,
+            date_token(date_value),
+            set_id,
+            strip_id,
+            group_id=group_id,
+            strip_uid=strip_uid,
+            margin_px=8,
+        )
         upsert_crop_metadata(cropped[CROP_METADATA_COLUMNS])
         save_initial_manifest_from_crops(cropped[CROP_METADATA_COLUMNS])
         st.success("Saved clinical crop boxes. Draw/check the ROI template below before prediction.")
 
-    refreshed_prediction_crops = crop_rows_for_strip(date_value, set_id, strip_id)
+    refreshed_prediction_crops = crop_rows_for_strip(date_value, set_id, strip_id, strip_uid=strip_uid)
     if refreshed_prediction_crops.get("crop_image_path", pd.Series(dtype=str)).map(is_existing_path).any():
-        roi_template_editor(date_value, set_id, strip_id, refreshed_prediction_crops)
+        roi_template_editor(date_value, set_id, strip_id, refreshed_prediction_crops, group_id=group_id, strip_uid=strip_uid)
 
     role_rows = []
     columns = st.columns(4)
@@ -2800,9 +3196,19 @@ def page_predict_clinical_strip() -> None:
 
     if st.button("Run clinical prediction", type="primary"):
         updated = edited.copy()
-        for column in ["date", "set_id", "strip_id", "raw_image_path", "corrected_image_path", "reaction_time_min", "reference_used", "reference_roi"]:
+        for column in ["strip_uid", "date", "group_id", "set_id", "strip_id", "raw_image_path", "corrected_image_path", "reaction_time_min", "reference_used", "reference_roi"]:
             updated[column] = crop_rows.iloc[0].get(column, "")
-        cropped = crop_all_tubes(image_path, updated, CROPS_DIR, date_token(date_value), set_id, strip_id, margin_px=8)
+        cropped = crop_all_tubes(
+            image_path,
+            updated,
+            CROPS_DIR,
+            date_token(date_value),
+            set_id,
+            strip_id,
+            group_id=group_id,
+            strip_uid=strip_uid,
+            margin_px=8,
+        )
         upsert_crop_metadata(cropped[CROP_METADATA_COLUMNS])
 
         role_df = pd.DataFrame(role_rows)
@@ -2811,15 +3217,17 @@ def page_predict_clinical_strip() -> None:
         for _, crop_row in cropped.iterrows():
             position = int(crop_row["tube_position"])
             role_row = role_df[role_df["tube_position"] == position].iloc[0]
-            tube_roi_id = roi_template_id_for_tube(date_value, set_id, strip_id, position)
+            tube_roi_id = roi_template_id_for_tube(date_value, set_id, strip_id, position, group_id=group_id, strip_uid=strip_uid)
             roi_template_id = (
                 tube_roi_id
                 if has_required_rois(get_template_by_id(templates, tube_roi_id))
-                else roi_template_id_for_strip(date_value, set_id, strip_id)
+                else roi_template_id_for_strip(date_value, set_id, strip_id, group_id=group_id, strip_uid=strip_uid)
             )
             rows.append(
                 build_manifest_row(
+                    strip_uid=strip_uid,
                     date=date_value,
+                    group_id=group_id,
                     set_id=set_id,
                     strip_id=strip_id,
                     tube_position=position,
@@ -2847,8 +3255,8 @@ def page_predict_clinical_strip() -> None:
         if not missing_prediction_rois.empty:
             st.error("Prediction stopped because required Liquid/Pellet ROIs are missing for this strip.")
             return
-        features_path = REPORT_DIR / f"{strip_prefix(date_value, set_id, strip_id)}_prediction_features.csv"
-        scores_path = REPORT_DIR / f"{strip_prefix(date_value, set_id, strip_id)}_prediction_scores.csv"
+        features_path = REPORT_DIR / f"{strip_prefix(date_value, group_id, set_id, strip_id, strip_uid)}_prediction_features.csv"
+        scores_path = REPORT_DIR / f"{strip_prefix(date_value, group_id, set_id, strip_id, strip_uid)}_prediction_scores.csv"
         features = extract_features_from_manifest(
             prediction_manifest,
             features_path,
@@ -2878,7 +3286,7 @@ def page_predict_clinical_strip() -> None:
                 upper_probability_threshold=upper,
                 prediction_mode=prediction_model_choice,
             )
-            prediction_path = REPORT_DIR / f"{strip_prefix(date_value, set_id, strip_id)}_predictions.csv"
+            prediction_path = REPORT_DIR / f"{strip_prefix(date_value, group_id, set_id, strip_id, strip_uid)}_predictions.csv"
             predictions.to_csv(prediction_path, index=False)
             active_model = load_project_summary(DB_PATH, PROJECT_DATA).get("active_model") or {}
             for _, prediction in predictions.iterrows():
@@ -2886,7 +3294,8 @@ def page_predict_clinical_strip() -> None:
                     DB_PATH,
                     model_id=active_model.get("model_id"),
                     sample_id=str(prediction.get("sample_id", "")),
-                    strip_id=db_strip_id(date_value, set_id, strip_id),
+                    strip_uid=db_strip_id(date_value, set_id, strip_id, group_id=group_id, strip_uid=strip_uid),
+                    strip_id=strip_id,
                     normalized_score=prediction.get("normalized_score"),
                     positive_probability=prediction.get("positive_probability"),
                     final_call=prediction.get("final_call", ""),

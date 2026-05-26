@@ -28,7 +28,9 @@ QC_STATUS_OPTIONS = [
 
 MANIFEST_COLUMNS = [
     "sample_id",
+    "strip_uid",
     "date",
+    "group_id",
     "set_id",
     "strip_id",
     "tube_position",
@@ -47,7 +49,9 @@ MANIFEST_COLUMNS = [
 ]
 
 CROP_METADATA_COLUMNS = [
+    "strip_uid",
     "date",
+    "group_id",
     "set_id",
     "strip_id",
     "raw_image_path",
@@ -106,11 +110,11 @@ def save_manifest(df: pd.DataFrame, path: str | Path) -> None:
 
 
 def load_crop_metadata(path: str | Path) -> pd.DataFrame:
-    return load_table(path, CROP_METADATA_COLUMNS)
+    return migrate_crop_metadata(load_table(path, CROP_METADATA_COLUMNS))
 
 
 def save_crop_metadata(df: pd.DataFrame, path: str | Path) -> None:
-    save_table(df, path, CROP_METADATA_COLUMNS)
+    save_table(migrate_crop_metadata(df), path, CROP_METADATA_COLUMNS)
 
 
 def date_token(date_value) -> str:
@@ -118,16 +122,55 @@ def date_token(date_value) -> str:
     return text.replace("-", "")
 
 
-def sample_id_for(date_value, set_id: str, strip_id: str, tube_position: int) -> str:
-    return f"{date_token(date_value)}_{set_id}_{strip_id}_pos{int(tube_position):02d}"
+def clean_identity_token(value: str, fallback: str = "unknown") -> str:
+    text = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(value).strip())
+    text = "_".join(part for part in text.split("_") if part)
+    return text or fallback
 
 
-def roi_template_id_for_strip(date_value, set_id: str, strip_id: str) -> str:
-    return f"{date_token(date_value)}_{set_id}_{strip_id}_roi_template"
+def normalize_group_id(group_id: str | None = "") -> str:
+    text = str(group_id or "").strip()
+    return text if text and text.lower() not in {"nan", "none"} else "default_group"
 
 
-def roi_template_id_for_tube(date_value, set_id: str, strip_id: str, tube_position: int) -> str:
-    return f"{date_token(date_value)}_{set_id}_{strip_id}_pos{int(tube_position):02d}_roi_template"
+def strip_uid_for(date_value, group_id: str = "", set_id: str = "", strip_id: str = "") -> str:
+    return "_".join(
+        [
+            clean_identity_token(date_token(date_value) or "unknown_date", "unknown_date"),
+            clean_identity_token(normalize_group_id(group_id), "default_group"),
+            clean_identity_token(str(set_id) or "default_set", "default_set"),
+            clean_identity_token(str(strip_id) or "strip", "strip"),
+        ]
+    )
+
+
+def sample_id_for(
+    date_value,
+    set_id: str,
+    strip_id: str,
+    tube_position: int,
+    group_id: str = "",
+    strip_uid: str = "",
+) -> str:
+    uid = str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
+    return f"{uid}_pos{int(tube_position):02d}"
+
+
+def roi_template_id_for_strip(date_value, set_id: str, strip_id: str, group_id: str = "", strip_uid: str = "") -> str:
+    uid = str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
+    return f"{uid}_roi_template"
+
+
+def roi_template_id_for_tube(
+    date_value,
+    set_id: str,
+    strip_id: str,
+    tube_position: int,
+    group_id: str = "",
+    strip_uid: str = "",
+) -> str:
+    uid = str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
+    return f"{uid}_pos{int(tube_position):02d}_roi_template"
 
 
 def target_label_for_role(role: str) -> str:
@@ -202,6 +245,27 @@ def concentration_label_for_role(role: str, concentration_M: str | float | int |
     return concentration_label_from_value(concentration_M)
 
 
+def migrate_crop_metadata(df: pd.DataFrame) -> pd.DataFrame:
+    output = df.copy()
+    for column in CROP_METADATA_COLUMNS:
+        if column not in output.columns:
+            output[column] = ""
+        output[column] = output[column].astype("object")
+    for idx, row in output.iterrows():
+        group_id = normalize_group_id(row.get("group_id", ""))
+        strip_uid = str(row.get("strip_uid", "") or "").strip()
+        if not strip_uid or strip_uid.lower() in {"nan", "none"}:
+            strip_uid = strip_uid_for(
+                row.get("date", "unknown_date"),
+                group_id,
+                row.get("set_id", "default_set"),
+                row.get("strip_id", "strip"),
+            )
+        output.at[idx, "group_id"] = group_id
+        output.at[idx, "strip_uid"] = strip_uid
+    return output[CROP_METADATA_COLUMNS]
+
+
 def migrate_manifest(df: pd.DataFrame) -> pd.DataFrame:
     output = df.copy()
     if "condition" in output.columns:
@@ -219,9 +283,32 @@ def migrate_manifest(df: pd.DataFrame) -> pd.DataFrame:
         output[column] = output[column].astype("object")
 
     for idx, row in output.iterrows():
+        group_id = normalize_group_id(row.get("group_id", ""))
+        strip_uid = str(row.get("strip_uid", "") or "").strip()
+        if not strip_uid or strip_uid.lower() in {"nan", "none"}:
+            strip_uid = strip_uid_for(
+                row.get("date", "unknown_date"),
+                group_id,
+                row.get("set_id", "default_set"),
+                row.get("strip_id", "strip"),
+            )
         role = row.get("role", "Clinical Sample")
         role = role if role in ROLES else "Clinical Sample"
         concentration_m = clean_concentration_m(role, row.get("concentration_M", ""))
+        output.at[idx, "group_id"] = group_id
+        output.at[idx, "strip_uid"] = strip_uid
+        try:
+            tube_position = int(float(row.get("tube_position", 0) or 0))
+        except (TypeError, ValueError):
+            tube_position = 0
+        output.at[idx, "sample_id"] = sample_id_for(
+            row.get("date", "unknown_date"),
+            row.get("set_id", "default_set"),
+            row.get("strip_id", "strip"),
+            tube_position,
+            group_id=group_id,
+            strip_uid=strip_uid,
+        )
         output.at[idx, "role"] = role
         output.at[idx, "concentration_M"] = concentration_m
         output.at[idx, "concentration_label"] = concentration_label_for_role(role, concentration_m)
@@ -240,6 +327,8 @@ def migrate_manifest(df: pd.DataFrame) -> pd.DataFrame:
                 row.get("date", ""),
                 row.get("set_id", ""),
                 row.get("strip_id", ""),
+                group_id=group_id,
+                strip_uid=strip_uid,
             )
         qc_status = str(row.get("qc_status", "")).strip()
         output.at[idx, "qc_status"] = qc_status if qc_status in QC_STATUS_OPTIONS else "ok"
@@ -257,7 +346,9 @@ def reference_roi_to_text(reference_roi: dict | str | None) -> str:
 
 def build_manifest_row(
     *,
+    strip_uid: str = "",
     date,
+    group_id: str = "",
     set_id: str,
     strip_id: str,
     tube_position: int,
@@ -276,11 +367,15 @@ def build_manifest_row(
 ) -> dict:
     role = role if role in ROLES else "Clinical Sample"
     concentration_M = clean_concentration_m(role, concentration_M)
+    group_id = normalize_group_id(group_id)
+    strip_uid = str(strip_uid or "").strip() or strip_uid_for(date, group_id, set_id, strip_id)
     if not roi_template_id:
-        roi_template_id = roi_template_id_for_strip(date, set_id, strip_id)
+        roi_template_id = roi_template_id_for_strip(date, set_id, strip_id, group_id=group_id, strip_uid=strip_uid)
     return {
-        "sample_id": sample_id_for(date, set_id, strip_id, tube_position),
+        "sample_id": sample_id_for(date, set_id, strip_id, tube_position, group_id=group_id, strip_uid=strip_uid),
+        "strip_uid": strip_uid,
         "date": str(date),
+        "group_id": group_id,
         "set_id": set_id,
         "strip_id": strip_id,
         "tube_position": int(tube_position),
@@ -313,4 +408,4 @@ def upsert_rows(existing: pd.DataFrame, rows: Iterable[dict], key: str = "sample
             existing[column] = ""
     existing = existing[~existing[key].isin(incoming[key])]
     combined = pd.concat([existing, incoming[MANIFEST_COLUMNS]], ignore_index=True)
-    return combined.sort_values(["date", "set_id", "strip_id", "tube_position"]).reset_index(drop=True)
+    return combined.sort_values(["date", "group_id", "set_id", "strip_id", "tube_position"]).reset_index(drop=True)
