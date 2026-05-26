@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -295,6 +296,64 @@ def polygon_from_canvas_json(canvas_json: dict | None, canvas_width: int, canvas
         y = top + (y_raw - min_y) * scale_y
         points.append(_clamp_point(x, y))
     return points
+
+
+def point_markers_from_canvas_json(canvas_json: dict | None, canvas_width: int, canvas_height: int) -> list[dict] | None:
+    if not canvas_json:
+        return None
+    objects = canvas_json.get("objects", [])
+    points = []
+
+    def _clamp_point(x_value: float, y_value: float) -> dict:
+        return {
+            "x_frac": max(0.0, min(1.0, x_value / max(canvas_width, 1))),
+            "y_frac": max(0.0, min(1.0, y_value / max(canvas_height, 1))),
+        }
+
+    for obj in objects:
+        obj_type = obj.get("type")
+        if obj_type not in {"circle", "ellipse"}:
+            continue
+        try:
+            left = float(obj.get("left", 0.0))
+            top = float(obj.get("top", 0.0))
+            scale_x = float(obj.get("scaleX", 1.0))
+            scale_y = float(obj.get("scaleY", 1.0))
+            if obj_type == "circle":
+                width = 2.0 * float(obj.get("radius", 0.0)) * scale_x
+                height = 2.0 * float(obj.get("radius", 0.0)) * scale_y
+            else:
+                width = 2.0 * float(obj.get("rx", 0.0)) * scale_x
+                height = 2.0 * float(obj.get("ry", 0.0)) * scale_y
+        except (TypeError, ValueError):
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        origin_x = str(obj.get("originX", "left")).lower()
+        origin_y = str(obj.get("originY", "top")).lower()
+        x = left if origin_x == "center" else left + width / 2.0
+        y = top if origin_y == "center" else top + height / 2.0
+        points.append(_clamp_point(x, y))
+    return points or None
+
+
+def mask_points_from_canvas_json(canvas_json: dict | None, canvas_width: int, canvas_height: int) -> list[dict] | None:
+    return polygon_from_canvas_json(canvas_json, canvas_width, canvas_height) or point_markers_from_canvas_json(
+        canvas_json,
+        canvas_width,
+        canvas_height,
+    )
+
+
+def sort_polygon_points_clockwise(points: list[dict]) -> list[dict]:
+    if len(points) < 3:
+        return points
+    center_x = sum(float(point["x_frac"]) for point in points) / len(points)
+    center_y = sum(float(point["y_frac"]) for point in points) / len(points)
+    return sorted(
+        points,
+        key=lambda point: math.atan2(float(point["y_frac"]) - center_y, float(point["x_frac"]) - center_x),
+    )
 
 
 def set_roi_rect(template: dict, roi_name: str, rect: tuple[float, float, float, float]) -> dict:

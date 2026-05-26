@@ -92,12 +92,13 @@ from src.roi_manager import (
     get_template_by_id,
     has_required_rois,
     load_roi_templates,
-    polygon_from_canvas_json,
+    mask_points_from_canvas_json,
     rect_from_canvas_json,
     save_roi_templates,
     set_roi_rect,
     set_tube_body_polygon,
     set_tube_body_trapezoid,
+    sort_polygon_points_clockwise,
     template_to_tube_body_mask_spec,
     upsert_template,
 )
@@ -2226,34 +2227,66 @@ def _tube_body_mask_editor(
     image = Image.open(crop_image_path).convert("RGB").resize((256, 512))
     st.markdown(f"**{title}**")
     st.caption(
-        "Click 4-6 points around the visible tube body, then close the polygon. "
-        "The Liquid/Pellet rectangles still define the analysis range; this mask removes outside-tube background."
+        "Mark 4-6 small points around the visible tube body. You do not need to close a polygon manually; "
+        "press the finish button after the points are placed. The Liquid/Pellet rectangles still define the "
+        "analysis range; this mask removes outside-tube background."
+    )
+    reset_token_key = f"{key}_point_canvas_reset_token"
+    if reset_token_key not in st.session_state:
+        st.session_state[reset_token_key] = 0
+    point_sort_key = f"{key}_sort_points"
+    auto_sort_points = st.checkbox(
+        "Auto-sort points around tube body before saving",
+        value=True,
+        key=point_sort_key,
+        help="Keep this on unless you intentionally clicked points in the exact polygon order.",
     )
     canvas_result = st_canvas(
-        fill_color="rgba(255, 220, 0, 0.12)",
+        fill_color="rgba(255, 220, 0, 0.35)",
         stroke_width=2,
         stroke_color="#ffd000",
         background_image=image,
         update_streamlit=True,
         height=512,
         width=256,
-        drawing_mode="polygon",
-        point_display_radius=4,
-        key=f"{key}_polygon_canvas",
+        drawing_mode="circle",
+        display_toolbar=True,
+        key=f"{key}_point_canvas_{st.session_state[reset_token_key]}",
     )
-    points = polygon_from_canvas_json(canvas_result.json_data, 256, 512)
+    raw_points = mask_points_from_canvas_json(canvas_result.json_data, 256, 512)
+    points = sort_polygon_points_clockwise(raw_points) if raw_points and auto_sort_points else raw_points
     point_count = 0 if points is None else len(points)
     if point_count:
-        st.caption(f"Detected polygon points: {point_count}")
+        st.caption(f"Detected mask points: {point_count}. The preview below shows the polygon that will be saved.")
+        preview = image.copy().convert("RGBA")
+        overlay = Image.new("RGBA", preview.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        pixel_points = [
+            (
+                int(float(point["x_frac"]) * preview.width),
+                int(float(point["y_frac"]) * preview.height),
+            )
+            for point in points
+        ]
+        if len(pixel_points) >= 3:
+            draw.polygon(pixel_points, fill=(255, 220, 0, 45), outline=(255, 208, 0, 255))
+        for idx, (x, y) in enumerate(pixel_points, start=1):
+            radius = 5
+            draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=(255, 80, 80, 230), outline=(255, 255, 255, 255))
+            draw.text((x + 6, y - 8), str(idx), fill=(255, 255, 255, 255))
+        st.image(Image.alpha_composite(preview, overlay).convert("RGB"), caption="Tube body mask preview", use_container_width=False)
     else:
-        st.caption("No completed polygon detected yet.")
+        st.caption("No marker points detected yet. Draw small circles on the tube boundary, then press the finish button.")
 
     saved = False
-    cols = st.columns(2)
-    if cols[0].button("Save tube body polygon", key=f"{key}_save_polygon_mask", disabled=points is None or len(points) < 4):
+    cols = st.columns(3)
+    if cols[0].button("Finish / use marked points as mask", key=f"{key}_save_polygon_mask", disabled=points is None or len(points) < 4):
         template = set_tube_body_polygon(template, points)
         saved = True
-    if cols[1].button("Clear tube body mask", key=f"{key}_clear_mask"):
+    if cols[1].button("Reset point canvas", key=f"{key}_reset_point_canvas"):
+        st.session_state[reset_token_key] += 1
+        st.rerun()
+    if cols[2].button("Clear saved mask", key=f"{key}_clear_mask"):
         template = clear_tube_body_mask(template)
         saved = True
 
