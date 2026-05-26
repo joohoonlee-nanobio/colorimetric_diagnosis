@@ -117,8 +117,20 @@ def save_crop_metadata(df: pd.DataFrame, path: str | Path) -> None:
     save_table(migrate_crop_metadata(df), path, CROP_METADATA_COLUMNS)
 
 
+def clean_optional_text(value) -> str:
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return "" if text.lower() in {"", "nan", "none", "<na>"} else text
+
+
 def date_token(date_value) -> str:
-    text = str(date_value)
+    text = clean_optional_text(date_value)
     return text.replace("-", "")
 
 
@@ -129,8 +141,7 @@ def clean_identity_token(value: str, fallback: str = "unknown") -> str:
 
 
 def normalize_group_id(group_id: str | None = "") -> str:
-    text = str(group_id or "").strip()
-    return text if text and text.lower() not in {"nan", "none"} else "default_group"
+    return clean_optional_text(group_id) or "default_group"
 
 
 def strip_uid_for(date_value, group_id: str = "", set_id: str = "", strip_id: str = "") -> str:
@@ -138,8 +149,8 @@ def strip_uid_for(date_value, group_id: str = "", set_id: str = "", strip_id: st
         [
             clean_identity_token(date_token(date_value) or "unknown_date", "unknown_date"),
             clean_identity_token(normalize_group_id(group_id), "default_group"),
-            clean_identity_token(str(set_id) or "default_set", "default_set"),
-            clean_identity_token(str(strip_id) or "strip", "strip"),
+            clean_identity_token(clean_optional_text(set_id) or "default_set", "default_set"),
+            clean_identity_token(clean_optional_text(strip_id) or "strip", "strip"),
         ]
     )
 
@@ -152,12 +163,12 @@ def sample_id_for(
     group_id: str = "",
     strip_uid: str = "",
 ) -> str:
-    uid = str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
+    uid = clean_optional_text(strip_uid) or strip_uid_for(date_value, group_id, set_id, strip_id)
     return f"{uid}_pos{int(tube_position):02d}"
 
 
 def roi_template_id_for_strip(date_value, set_id: str, strip_id: str, group_id: str = "", strip_uid: str = "") -> str:
-    uid = str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
+    uid = clean_optional_text(strip_uid) or strip_uid_for(date_value, group_id, set_id, strip_id)
     return f"{uid}_roi_template"
 
 
@@ -169,7 +180,7 @@ def roi_template_id_for_tube(
     group_id: str = "",
     strip_uid: str = "",
 ) -> str:
-    uid = str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
+    uid = clean_optional_text(strip_uid) or strip_uid_for(date_value, group_id, set_id, strip_id)
     return f"{uid}_pos{int(tube_position):02d}_roi_template"
 
 

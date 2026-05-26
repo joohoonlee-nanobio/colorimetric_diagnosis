@@ -252,6 +252,51 @@ def rect_from_canvas_json(canvas_json: dict | None, canvas_width: int, canvas_he
     return x1, y1, x2, y2
 
 
+def polygon_from_canvas_json(canvas_json: dict | None, canvas_width: int, canvas_height: int) -> list[dict] | None:
+    if not canvas_json:
+        return None
+    objects = canvas_json.get("objects", [])
+    polygons = [obj for obj in objects if obj.get("type") == "polygon"]
+    if not polygons:
+        return None
+    obj = polygons[-1]
+    raw_points = obj.get("points", [])
+    if len(raw_points) < 3:
+        return None
+
+    def _clamp_point(x_value: float, y_value: float) -> dict:
+        return {
+            "x_frac": max(0.0, min(1.0, x_value / max(canvas_width, 1))),
+            "y_frac": max(0.0, min(1.0, y_value / max(canvas_height, 1))),
+        }
+
+    try:
+        raw_xy = [(float(point["x"]), float(point["y"])) for point in raw_points]
+    except (TypeError, KeyError, ValueError):
+        return None
+
+    if all(0 <= x <= canvas_width and 0 <= y <= canvas_height for x, y in raw_xy):
+        return [_clamp_point(x, y) for x, y in raw_xy]
+
+    left = float(obj.get("left", 0.0))
+    top = float(obj.get("top", 0.0))
+    width = float(obj.get("width", 0.0))
+    height = float(obj.get("height", 0.0))
+    scale_x = float(obj.get("scaleX", 1.0))
+    scale_y = float(obj.get("scaleY", 1.0))
+    path_offset = obj.get("pathOffset", {}) or {}
+    offset_x = float(path_offset.get("x", min(x for x, _ in raw_xy) + width / 2.0))
+    offset_y = float(path_offset.get("y", min(y for _, y in raw_xy) + height / 2.0))
+    min_x = offset_x - width / 2.0
+    min_y = offset_y - height / 2.0
+    points = []
+    for x_raw, y_raw in raw_xy:
+        x = left + (x_raw - min_x) * scale_x
+        y = top + (y_raw - min_y) * scale_y
+        points.append(_clamp_point(x, y))
+    return points
+
+
 def set_roi_rect(template: dict, roi_name: str, rect: tuple[float, float, float, float]) -> dict:
     prefix = ROI_FIELD_PREFIXES[roi_name]
     x1, y1, x2, y2 = rect
@@ -259,6 +304,29 @@ def set_roi_rect(template: dict, roi_name: str, rect: tuple[float, float, float,
     template[f"{prefix}_y1_frac"] = y1
     template[f"{prefix}_x2_frac"] = x2
     template[f"{prefix}_y2_frac"] = y2
+    return template
+
+
+def set_tube_body_polygon(template: dict, points: list[dict]) -> dict:
+    template["mask_type"] = "polygon"
+    template["tube_body_top_y_frac"] = ""
+    template["tube_body_bottom_y_frac"] = ""
+    template["tube_body_top_width_frac"] = ""
+    template["tube_body_bottom_width_frac"] = ""
+    template["tube_body_center_x_frac"] = ""
+    template["mask_coordinates_json"] = json.dumps(
+        {
+            "mask_type": "polygon",
+            "points": [
+                {
+                    "x_frac": float(point["x_frac"]),
+                    "y_frac": float(point["y_frac"]),
+                }
+                for point in points
+            ],
+        },
+        sort_keys=True,
+    )
     return template
 
 

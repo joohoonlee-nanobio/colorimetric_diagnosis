@@ -40,6 +40,7 @@ from src.database import (
     import_project_bundle,
     init_db,
     load_project_summary,
+    prune_legacy_duplicate_records,
     save_color_correction as db_save_color_correction,
     save_image_features as db_save_image_features,
     save_image_scores as db_save_image_scores,
@@ -58,6 +59,7 @@ from src.metadata_manager import (
     MANIFEST_COLUMNS,
     ROLES,
     build_manifest_row,
+    clean_optional_text,
     concentration_label_for_role,
     date_token,
     load_crop_metadata,
@@ -90,9 +92,11 @@ from src.roi_manager import (
     get_template_by_id,
     has_required_rois,
     load_roi_templates,
+    polygon_from_canvas_json,
     rect_from_canvas_json,
     save_roi_templates,
     set_roi_rect,
+    set_tube_body_polygon,
     set_tube_body_trapezoid,
     template_to_tube_body_mask_spec,
     upsert_template,
@@ -138,6 +142,7 @@ CROPS_DIR = ASSETS / "cropped_tubes"
 DPV_RAW_DIR = ASSETS / "dpv_raw"
 CONFIG_DATA_DIR = PROJECT_DATA / "config"
 DB_PATH = PROJECT_DATA / "app.db"
+STARTUP_SYNC_MARKER = CONFIG_DATA_DIR / ".startup_sync_complete.json"
 LEGACY_DATA = ROOT / "data"
 LEGACY_OUTPUTS = ROOT / "outputs"
 LEGACY_METADATA_DIR = LEGACY_DATA / "metadata"
@@ -185,6 +190,7 @@ PAGE_NAMES = [
     "Scoring",
     "Training / Model Builder",
     "Clinical Prediction",
+    "Delete Strip Data",
     "Settings",
 ]
 
@@ -236,10 +242,26 @@ def ensure_project_dirs() -> None:
     ]:
         path.mkdir(parents=True, exist_ok=True)
     init_db(DB_PATH)
-    migrate_legacy_metadata_files()
-    hydrate_csv_exports_from_db()
-    if database_needs_initial_csv_sync():
-        sync_existing_csvs_to_db()
+    prune_legacy_duplicate_records(DB_PATH)
+    first_sync = not STARTUP_SYNC_MARKER.exists()
+    if first_sync:
+        migrate_legacy_metadata_files()
+        hydrate_csv_exports_from_db()
+    identity_changes = migrate_feature_score_identity_files()
+    needs_csv_sync = database_needs_initial_csv_sync()
+    if first_sync or needs_csv_sync or any(identity_changes.values()):
+        if first_sync or needs_csv_sync:
+            sync_existing_csvs_to_db()
+        elif any(identity_changes.values()):
+            if FEATURE_CSV.exists():
+                sync_features_to_db(pd.read_csv(FEATURE_CSV))
+            if SCORE_CSV.exists():
+                sync_scores_to_db(pd.read_csv(SCORE_CSV))
+        prune_legacy_duplicate_records(DB_PATH)
+        STARTUP_SYNC_MARKER.write_text(
+            json.dumps({"completed_at": datetime.now().isoformat(timespec="seconds")}, indent=2),
+            encoding="utf-8",
+        )
 
 
 def _copy_tree_contents_if_missing(source: Path, destination: Path) -> None:
@@ -463,7 +485,7 @@ def row_is_excluded(row: pd.Series | dict) -> bool:
 
 
 def db_strip_id(date_value, set_id: str, strip_id: str, group_id: str = "", strip_uid: str = "") -> str:
-    return str(strip_uid or "").strip() or strip_uid_for(date_value, group_id, set_id, strip_id)
+    return clean_optional_text(strip_uid) or strip_uid_for(date_value, group_id, set_id, strip_id)
 
 
 def strip_id_from_db(value: str) -> str:
@@ -508,10 +530,14 @@ def portable_project_file_path(value, destination_dir: Path) -> str:
 
 def active_model_path() -> Path:
     try:
-        active = load_project_summary(DB_PATH, PROJECT_DATA).get("active_model")
+        init_db(DB_PATH)
+        with get_connection(DB_PATH) as conn:
+            active = conn.execute(
+                "SELECT model_path FROM model_registry WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
     except Exception:
         active = None
-    if active and active.get("model_path"):
+    if active and active["model_path"]:
         path = Path(active["model_path"])
         return path if path.is_absolute() else PROJECT_DATA / path
     return MODEL_PATH
@@ -778,6 +804,81 @@ def sync_scores_to_db(scores: pd.DataFrame) -> None:
             normalized_score_clipped=row.get("normalized_score_clipped"),
             score_metric_used="blue_release_score",
         )
+
+
+def canonical_tube_identity_lookup() -> dict[tuple[str, str, str, str, int], dict]:
+    manifest = load_manifest(MANIFEST_PATH)
+    if manifest.empty:
+        return {}
+    lookup: dict[tuple[str, str, str, str, int], dict] = {}
+    for _, row in manifest.iterrows():
+        try:
+            position = int(row.get("tube_position", 0))
+        except (TypeError, ValueError):
+            continue
+        date_value = str(row.get("date", ""))
+        group_id = normalize_group_id(row.get("group_id", ""))
+        set_id = str(row.get("set_id", ""))
+        strip_id = str(row.get("strip_id", ""))
+        entry = {
+            "sample_id": str(row.get("sample_id", "")),
+            "strip_uid": clean_optional_text(row.get("strip_uid", ""))
+            or strip_uid_for(date_value, group_id, set_id, strip_id),
+            "group_id": group_id,
+            "date": date_value,
+            "set_id": set_id,
+            "strip_id": strip_id,
+        }
+        lookup[(date_value, group_id, set_id, strip_id, position)] = entry
+        lookup[(date_value, "", set_id, strip_id, position)] = entry
+        lookup[(date_value, "default_group", set_id, strip_id, position)] = entry
+    return lookup
+
+
+def migrate_feature_score_identity_file(path: Path) -> int:
+    if not path.exists():
+        return 0
+    try:
+        frame = pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return 0
+    if frame.empty:
+        return 0
+    lookup = canonical_tube_identity_lookup()
+    if not lookup:
+        return 0
+    changed = 0
+    for column in ["strip_uid", "group_id"]:
+        if column not in frame.columns:
+            frame[column] = ""
+    for idx, row in frame.iterrows():
+        try:
+            position = int(row.get("tube_position", 0))
+        except (TypeError, ValueError):
+            continue
+        date_value = str(row.get("date", ""))
+        group_id = normalize_group_id(row.get("group_id", ""))
+        key = (date_value, group_id, str(row.get("set_id", "")), str(row.get("strip_id", "")), position)
+        identity = lookup.get(key)
+        if identity is None:
+            identity = lookup.get((date_value, "", str(row.get("set_id", "")), str(row.get("strip_id", "")), position))
+        if identity is None:
+            continue
+        for column, value in identity.items():
+            if column in frame.columns and str(frame.at[idx, column]) == str(value):
+                continue
+            frame.at[idx, column] = value
+            changed += 1
+    if changed:
+        frame.to_csv(path, index=False)
+    return changed
+
+
+def migrate_feature_score_identity_files() -> dict[str, int]:
+    return {
+        "features": migrate_feature_score_identity_file(FEATURE_CSV),
+        "scores": migrate_feature_score_identity_file(SCORE_CSV),
+    }
 
 
 def _save_selected_features(features: pd.DataFrame, selected_strips: list[str]) -> pd.DataFrame:
@@ -1204,9 +1305,7 @@ def strip_options_from_crop_metadata() -> pd.DataFrame:
     crop_meta = load_crop_metadata(CROP_METADATA_PATH)
     if crop_meta.empty:
         return pd.DataFrame(columns=["strip_uid", "date", "group_id", "set_id", "strip_id", "label"])
-    strips = crop_meta[["strip_uid", "date", "group_id", "set_id", "strip_id"]].drop_duplicates().copy()
-    strips["label"] = strips.apply(strip_display_label, axis=1)
-    return strips.sort_values(["date", "group_id", "set_id", "strip_id", "strip_uid"]).reset_index(drop=True)
+    return strip_options_from_frame(crop_meta)
 
 
 def strip_options_from_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -1220,7 +1319,7 @@ def strip_options_from_frame(df: pd.DataFrame) -> pd.DataFrame:
         output["strip_uid"] = ""
     for idx, row in output.iterrows():
         group_id = normalize_group_id(row.get("group_id", ""))
-        strip_uid = str(row.get("strip_uid", "") or "").strip() or strip_uid_for(
+        strip_uid = clean_optional_text(row.get("strip_uid", "")) or strip_uid_for(
             row.get("date", "unknown_date"),
             group_id,
             row.get("set_id", "default_set"),
@@ -1236,18 +1335,59 @@ def strip_options_from_frame(df: pd.DataFrame) -> pd.DataFrame:
 def filter_by_strip_uids(df: pd.DataFrame, selected_strip_uids: list[str]) -> pd.DataFrame:
     if df.empty or not selected_strip_uids:
         return df.iloc[0:0].copy()
-    selected = {str(value) for value in selected_strip_uids}
-    if "strip_uid" in df.columns:
-        return df[df["strip_uid"].astype(str).isin(selected)].copy()
-    fallback = df.copy()
-    for column in ["date", "group_id", "set_id", "strip_id"]:
-        if column not in fallback.columns:
-            fallback[column] = ""
-    fallback["_strip_uid_fallback"] = fallback.apply(
-        lambda row: strip_uid_for(row.get("date", ""), row.get("group_id", ""), row.get("set_id", ""), row.get("strip_id", "")),
+    selected = {clean_optional_text(value) for value in selected_strip_uids if clean_optional_text(value)}
+    if not selected:
+        return df.iloc[0:0].copy()
+    output = df.copy()
+    for column in ["date", "group_id", "set_id", "strip_id", "strip_uid"]:
+        if column not in output.columns:
+            output[column] = ""
+    output["_strip_uid_normalized"] = output.apply(
+        lambda row: clean_optional_text(row.get("strip_uid", ""))
+        or strip_uid_for(row.get("date", ""), row.get("group_id", ""), row.get("set_id", ""), row.get("strip_id", "")),
         axis=1,
     )
-    return fallback[fallback["_strip_uid_fallback"].astype(str).isin(selected)].drop(columns=["_strip_uid_fallback"]).copy()
+    return output[output["_strip_uid_normalized"].isin(selected)].drop(columns=["_strip_uid_normalized"]).copy()
+
+
+def strip_checkbox_selector(title: str, strip_options: pd.DataFrame, key_prefix: str) -> list[str]:
+    if strip_options.empty:
+        st.info("No strips are available.")
+        return []
+    rows = strip_options.reset_index(drop=True)
+    uid_list = rows["strip_uid"].astype(str).tolist()
+    col_a, col_b = st.columns([1, 1])
+    if col_a.button("Select all strips", key=f"{key_prefix}_select_all"):
+        for uid in uid_list:
+            st.session_state[f"{key_prefix}_{uid}"] = True
+        st.rerun()
+    if col_b.button("Clear strip selection", key=f"{key_prefix}_clear_all"):
+        for uid in uid_list:
+            st.session_state[f"{key_prefix}_{uid}"] = False
+        st.rerun()
+
+    selected: list[str] = []
+    with st.expander(title, expanded=True):
+        st.caption("Each row is `date | group_id | set_id | strip_id`; the app uses strip_uid internally.")
+        for _, row in rows.iterrows():
+            uid = str(row["strip_uid"])
+            label = str(row["label"])
+            key = f"{key_prefix}_{uid}"
+            if key not in st.session_state:
+                st.session_state[key] = True
+            checked = st.checkbox(label, key=key)
+            if checked:
+                selected.append(uid)
+    return selected
+
+
+def read_optional_csv(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
 
 
 def select_registered_strip(label: str = "Registered strip") -> dict | None:
@@ -1313,6 +1453,275 @@ def image_path_from_crop_rows(crop_rows: pd.DataFrame) -> Path | None:
     if raw and Path(raw).exists():
         return Path(raw)
     return None
+
+
+def load_strip_delete_context() -> dict:
+    return {
+        "crop_meta": load_crop_metadata(CROP_METADATA_PATH),
+        "manifest": load_manifest(MANIFEST_PATH),
+        "features": read_optional_csv(FEATURE_CSV),
+        "scores": read_optional_csv(SCORE_CSV),
+        "strip_templates": load_roi_templates(ROI_TEMPLATE_PATH),
+        "tube_overrides": load_tube_roi_overrides(),
+        "color_corrections": read_optional_csv(COLOR_CORRECTION_PATH),
+    }
+
+
+def all_strip_options_for_delete(context: dict | None = None) -> pd.DataFrame:
+    context = context or load_strip_delete_context()
+    frames = []
+    for frame in [
+        context["crop_meta"],
+        context["manifest"],
+    ]:
+        if not frame.empty:
+            frames.append(frame)
+    if not frames:
+        return pd.DataFrame(columns=["strip_uid", "date", "group_id", "set_id", "strip_id", "label"])
+    return strip_options_from_frame(pd.concat(frames, ignore_index=True, sort=False))
+
+
+def path_from_project_value(value) -> Path | None:
+    if value is None or pd.isna(value):
+        return None
+    text = str(value).strip()
+    if not text or text.lower() == "nan":
+        return None
+    path = Path(text)
+    return path if path.is_absolute() else PROJECT_DATA / path
+
+
+def rows_for_strip_or_samples(df: pd.DataFrame, strip_uid: str, sample_ids: set[str]) -> pd.DataFrame:
+    if df.empty:
+        return df.iloc[0:0].copy()
+    rows = filter_by_strip_uids(df, [strip_uid])
+    if sample_ids and "sample_id" in df.columns:
+        sample_rows = df[df["sample_id"].astype(str).isin(sample_ids)].copy()
+        rows = pd.concat([rows, sample_rows], ignore_index=False).drop_duplicates()
+    return rows
+
+
+def collect_strip_delete_data(strip_uid: str, context: dict | None = None) -> dict:
+    context = context or load_strip_delete_context()
+    crop_rows = filter_by_strip_uids(context["crop_meta"], [strip_uid])
+    manifest_rows = filter_by_strip_uids(context["manifest"], [strip_uid])
+    strip_templates = filter_by_strip_uids(context["strip_templates"], [strip_uid])
+    color_rows = filter_by_strip_uids(context["color_corrections"], [strip_uid])
+    sample_ids = set()
+    for frame in [manifest_rows]:
+        if not frame.empty and "sample_id" in frame.columns:
+            sample_ids.update(frame["sample_id"].dropna().astype(str).tolist())
+    if not crop_rows.empty:
+        for _, row in crop_rows.iterrows():
+            try:
+                sample_ids.add(
+                    sample_id_for(
+                        row.get("date", ""),
+                        row.get("set_id", ""),
+                        row.get("strip_id", ""),
+                        int(row.get("tube_position", 0)),
+                        group_id=row.get("group_id", ""),
+                        strip_uid=strip_uid,
+                    )
+                )
+            except (TypeError, ValueError):
+                continue
+    feature_rows = rows_for_strip_or_samples(context["features"], strip_uid, sample_ids)
+    score_rows = rows_for_strip_or_samples(context["scores"], strip_uid, sample_ids)
+    tube_overrides = rows_for_strip_or_samples(context["tube_overrides"], strip_uid, sample_ids)
+    for frame in [feature_rows, score_rows, tube_overrides]:
+        if not frame.empty and "sample_id" in frame.columns:
+            sample_ids.update(frame["sample_id"].dropna().astype(str).tolist())
+    file_values = []
+    for frame in [crop_rows, manifest_rows]:
+        if not frame.empty:
+            for column in ["raw_image_path", "corrected_image_path", "crop_image_path"]:
+                if column in frame.columns:
+                    file_values.extend(frame[column].dropna().astype(str).tolist())
+    if not feature_rows.empty and "roi_overlay_path" in feature_rows.columns:
+        file_values.extend(feature_rows["roi_overlay_path"].dropna().astype(str).tolist())
+    file_values.extend(str(ROI_QC_DIR / f"{sample_id}_roi_overlay.png") for sample_id in sample_ids)
+    file_values.extend(str(path) for path in OVERLAY_DIR.glob(f"{strip_uid}*"))
+    file_values.extend(str(path) for path in REPORT_DIR.glob(f"{strip_uid}_prediction_*"))
+    existing_files = []
+    for value in file_values:
+        path = path_from_project_value(value)
+        if path is not None and path.exists() and path.is_file():
+            existing_files.append(str(path))
+    return {
+        "crop_rows": crop_rows,
+        "manifest_rows": manifest_rows,
+        "feature_rows": feature_rows,
+        "score_rows": score_rows,
+        "strip_templates": strip_templates,
+        "tube_overrides": tube_overrides,
+        "color_rows": color_rows,
+        "sample_ids": sorted(sample_ids),
+        "existing_files": sorted(set(existing_files)),
+    }
+
+
+def preview_strip_delete_card(option_row: pd.Series | dict, delete_data: dict) -> None:
+    data = option_row.to_dict() if isinstance(option_row, pd.Series) else option_row
+    strip_uid = str(data.get("strip_uid", ""))
+    label = str(data.get("label", strip_uid))
+    crop_rows = delete_data["crop_rows"]
+    manifest_rows = delete_data["manifest_rows"]
+    feature_rows = delete_data["feature_rows"]
+    score_rows = delete_data["score_rows"]
+    sample_ids = delete_data["sample_ids"]
+    files = delete_data["existing_files"]
+    with st.expander(label, expanded=False):
+        metric_cols = st.columns(6)
+        metric_cols[0].metric("Tubes", len(manifest_rows) if not manifest_rows.empty else len(crop_rows))
+        metric_cols[1].metric("Crops", int(crop_rows["crop_image_path"].map(is_existing_path).sum()) if "crop_image_path" in crop_rows else 0)
+        metric_cols[2].metric("Feature rows", len(feature_rows))
+        metric_cols[3].metric("Score rows", len(score_rows))
+        metric_cols[4].metric("ROI rows", len(delete_data["strip_templates"]) + len(delete_data["tube_overrides"]))
+        metric_cols[5].metric("Files", len(files))
+        st.caption(f"strip_uid: `{strip_uid}`")
+
+        image_cols = st.columns(3)
+        preview_paths = []
+        if not crop_rows.empty:
+            for column in ["corrected_image_path", "raw_image_path"]:
+                value = str(crop_rows.iloc[0].get(column, ""))
+                if is_existing_path(value) and value not in preview_paths:
+                    preview_paths.append(value)
+        crop_preview_paths = []
+        if not crop_rows.empty and "crop_image_path" in crop_rows.columns:
+            crop_preview_paths = [path for path in crop_rows["crop_image_path"].dropna().astype(str).tolist() if is_existing_path(path)][:4]
+        for idx, path in enumerate(preview_paths[:2]):
+            with image_cols[idx]:
+                st.image(path, caption=Path(path).name, use_container_width=True)
+        with image_cols[2]:
+            if crop_preview_paths:
+                st.image(crop_preview_paths, caption=[Path(path).name for path in crop_preview_paths], width=110)
+            else:
+                st.caption("No crop preview files found.")
+
+        if not manifest_rows.empty:
+            show_columns = [column for column in ["sample_id", "tube_position", "role", "sample_name", "concentration_label", "qc_status"] if column in manifest_rows.columns]
+            st.dataframe(manifest_rows[show_columns], use_container_width=True, hide_index=True)
+        if files:
+            st.caption("Files that will be removed:")
+            st.dataframe(pd.DataFrame({"file": files}), use_container_width=True, hide_index=True)
+        if sample_ids:
+            st.caption(f"Sample IDs affected: {len(sample_ids)}")
+
+
+def drop_csv_rows_by_strip_uid(path: Path, selected_strip_uids: list[str], loader=None, saver=None) -> int:
+    if loader is not None:
+        frame = loader(path)
+    else:
+        frame = read_optional_csv(path)
+    if frame.empty:
+        return 0
+    selected_rows = filter_by_strip_uids(frame, selected_strip_uids)
+    remaining = frame.drop(index=selected_rows.index, errors="ignore")
+    removed = len(frame) - len(remaining)
+    if saver is not None:
+        saver(remaining, path)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        remaining.to_csv(path, index=False)
+    return removed
+
+
+def drop_csv_rows_by_strip_uid_or_samples(
+    path: Path,
+    selected_strip_uids: list[str],
+    sample_ids: list[str],
+    loader=None,
+    saver=None,
+) -> int:
+    if loader is not None:
+        frame = loader(path)
+    else:
+        frame = read_optional_csv(path)
+    if frame.empty:
+        return 0
+    selected_rows = filter_by_strip_uids(frame, selected_strip_uids)
+    selected_indexes = set(selected_rows.index.tolist())
+    if sample_ids and "sample_id" in frame.columns:
+        sample_mask = frame["sample_id"].astype(str).isin({str(value) for value in sample_ids})
+        selected_indexes.update(frame.index[sample_mask].tolist())
+    remaining = frame.drop(index=sorted(selected_indexes), errors="ignore")
+    removed = len(frame) - len(remaining)
+    if saver is not None:
+        saver(remaining, path)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        remaining.to_csv(path, index=False)
+    return removed
+
+
+def delete_project_file(path_text: str) -> int:
+    path = path_from_project_value(path_text)
+    if path is None or not path.exists() or not path.is_file():
+        return 0
+    if not _is_safe_project_path(path):
+        raise ValueError(f"Refusing to delete outside project directory: {path}")
+    path.unlink()
+    return 1
+
+
+def delete_strips_from_database(selected_strip_uids: list[str], sample_ids: list[str]) -> None:
+    if not selected_strip_uids and not sample_ids:
+        return
+    selected_strip_uids = [str(value) for value in selected_strip_uids]
+    sample_ids = [str(value) for value in sample_ids]
+    with get_connection(DB_PATH) as conn:
+        if sample_ids:
+            for start in range(0, len(sample_ids), 500):
+                chunk = sample_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(f"DELETE FROM predictions WHERE sample_id IN ({placeholders})", chunk)
+                conn.execute(f"DELETE FROM image_scores WHERE sample_id IN ({placeholders})", chunk)
+                conn.execute(f"DELETE FROM image_features WHERE sample_id IN ({placeholders})", chunk)
+                conn.execute(f"DELETE FROM tube_roi_overrides WHERE sample_id IN ({placeholders})", chunk)
+        if selected_strip_uids:
+            for start in range(0, len(selected_strip_uids), 500):
+                chunk = selected_strip_uids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for table in ["predictions", "color_corrections", "roi_templates", "tubes", "strips"]:
+                    conn.execute(f"DELETE FROM {table} WHERE strip_uid IN ({placeholders})", chunk)
+                for table in ["predictions", "color_corrections", "roi_templates", "tubes", "strips"]:
+                    conn.execute(f"DELETE FROM {table} WHERE strip_id IN ({placeholders})", chunk)
+
+
+def delete_selected_strip_data(selected_strip_uids: list[str]) -> dict:
+    selected_strip_uids = [str(value) for value in selected_strip_uids]
+    collected = {uid: collect_strip_delete_data(uid) for uid in selected_strip_uids}
+    sample_ids = sorted({sample_id for data in collected.values() for sample_id in data["sample_ids"]})
+    files = sorted({file for data in collected.values() for file in data["existing_files"]})
+
+    removed_files = 0
+    for file_path in files:
+        removed_files += delete_project_file(file_path)
+
+    removed_rows = {
+        "crop_metadata": drop_csv_rows_by_strip_uid(CROP_METADATA_PATH, selected_strip_uids, loader=load_crop_metadata, saver=save_crop_metadata),
+        "manifest": drop_csv_rows_by_strip_uid(MANIFEST_PATH, selected_strip_uids, loader=load_manifest, saver=save_manifest),
+        "roi_templates": drop_csv_rows_by_strip_uid(ROI_TEMPLATE_PATH, selected_strip_uids, loader=load_roi_templates, saver=save_roi_templates),
+        "tube_roi_overrides": drop_csv_rows_by_strip_uid_or_samples(
+            TUBE_ROI_OVERRIDE_PATH,
+            selected_strip_uids,
+            sample_ids,
+            loader=load_tube_roi_overrides,
+            saver=save_roi_templates,
+        ),
+        "color_corrections": drop_csv_rows_by_strip_uid(COLOR_CORRECTION_PATH, selected_strip_uids),
+        "features": drop_csv_rows_by_strip_uid_or_samples(FEATURE_CSV, selected_strip_uids, sample_ids),
+        "scores": drop_csv_rows_by_strip_uid_or_samples(SCORE_CSV, selected_strip_uids, sample_ids),
+    }
+    delete_strips_from_database(selected_strip_uids, sample_ids)
+    return {
+        "strip_count": len(selected_strip_uids),
+        "sample_count": len(sample_ids),
+        "deleted_files": removed_files,
+        "removed_rows": removed_rows,
+    }
 
 
 def save_initial_manifest_from_crops(crop_rows: pd.DataFrame) -> None:
@@ -1774,7 +2183,6 @@ def _roi_editor_canvas(
     stroke_colors = {
         "Liquid ROI": "#00b4ff",
         "Pellet ROI": "#ff5050",
-        "Background ROI": "#808080",
     }
     st.caption(f"Draw one rectangle for {roi_name}. The last rectangle drawn is saved.")
     canvas_result = st_canvas(
@@ -1808,34 +2216,66 @@ def _tube_body_mask_editor(
         "bottom_width_fraction": 0.34,
         "center_x_frac": 0.50,
     }
+    def _mask_value(name: str, default: float) -> float:
+        try:
+            value = float(spec.get(name, default))
+        except (TypeError, ValueError):
+            return default
+        return value if np.isfinite(value) else default
+
+    image = Image.open(crop_image_path).convert("RGB").resize((256, 512))
     st.markdown(f"**{title}**")
     st.caption(
-        "Optional conical mask. The rectangular Liquid/Pellet ROI still defines the analysis range; "
-        "this mask removes outside-tube background from the lower tapered region."
+        "Click 4-6 points around the visible tube body, then close the polygon. "
+        "The Liquid/Pellet rectangles still define the analysis range; this mask removes outside-tube background."
     )
-    col_a, col_b = st.columns(2)
-    top_y = col_a.slider("Mask top y", 0.0, 1.0, float(spec.get("top_y_frac", 0.02)), 0.01, key=f"{key}_top_y")
-    bottom_y = col_b.slider("Mask bottom y", 0.0, 1.0, float(spec.get("bottom_y_frac", 0.98)), 0.01, key=f"{key}_bottom_y")
-    col_c, col_d, col_e = st.columns(3)
-    top_width = col_c.slider("Top width fraction", 0.05, 1.0, float(spec.get("top_width_fraction", 0.82)), 0.01, key=f"{key}_top_width")
-    bottom_width = col_d.slider("Bottom width fraction", 0.02, 1.0, float(spec.get("bottom_width_fraction", 0.34)), 0.01, key=f"{key}_bottom_width")
-    center_x = col_e.slider("Center x", 0.0, 1.0, float(spec.get("center_x_frac", 0.50)), 0.01, key=f"{key}_center_x")
+    canvas_result = st_canvas(
+        fill_color="rgba(255, 220, 0, 0.12)",
+        stroke_width=2,
+        stroke_color="#ffd000",
+        background_image=image,
+        update_streamlit=True,
+        height=512,
+        width=256,
+        drawing_mode="polygon",
+        point_display_radius=4,
+        key=f"{key}_polygon_canvas",
+    )
+    points = polygon_from_canvas_json(canvas_result.json_data, 256, 512)
+    point_count = 0 if points is None else len(points)
+    if point_count:
+        st.caption(f"Detected polygon points: {point_count}")
+    else:
+        st.caption("No completed polygon detected yet.")
 
     saved = False
     cols = st.columns(2)
-    if cols[0].button("Save tube body mask", key=f"{key}_save_mask", disabled=bottom_y <= top_y):
-        template = set_tube_body_trapezoid(
-            template,
-            top_y_frac=top_y,
-            bottom_y_frac=bottom_y,
-            top_width_frac=top_width,
-            bottom_width_frac=bottom_width,
-            center_x_frac=center_x,
-        )
+    if cols[0].button("Save tube body polygon", key=f"{key}_save_polygon_mask", disabled=points is None or len(points) < 4):
+        template = set_tube_body_polygon(template, points)
         saved = True
     if cols[1].button("Clear tube body mask", key=f"{key}_clear_mask"):
         template = clear_tube_body_mask(template)
         saved = True
+
+    with st.expander("Fallback trapezoid controls"):
+        st.caption("Use these only if polygon clicking is awkward for a specific image.")
+        col_a, col_b = st.columns(2)
+        top_y = col_a.slider("Mask top y", 0.0, 1.0, _mask_value("top_y_frac", 0.02), 0.01, key=f"{key}_top_y")
+        bottom_y = col_b.slider("Mask bottom y", 0.0, 1.0, _mask_value("bottom_y_frac", 0.98), 0.01, key=f"{key}_bottom_y")
+        col_c, col_d, col_e = st.columns(3)
+        top_width = col_c.slider("Top width fraction", 0.05, 1.0, _mask_value("top_width_fraction", 0.82), 0.01, key=f"{key}_top_width")
+        bottom_width = col_d.slider("Bottom width fraction", 0.02, 1.0, _mask_value("bottom_width_fraction", 0.34), 0.01, key=f"{key}_bottom_width")
+        center_x = col_e.slider("Center x", 0.0, 1.0, _mask_value("center_x_frac", 0.50), 0.01, key=f"{key}_center_x")
+        if st.button("Save fallback trapezoid mask", key=f"{key}_save_trapezoid_mask", disabled=bottom_y <= top_y):
+            template = set_tube_body_trapezoid(
+                template,
+                top_y_frac=top_y,
+                bottom_y_frac=bottom_y,
+                top_width_frac=top_width,
+                bottom_width_frac=bottom_width,
+                center_x_frac=center_x,
+            )
+            saved = True
     return template, saved
 
 
@@ -1872,25 +2312,24 @@ def roi_template_editor(
     st.markdown("**Strip-Level ROI Template**")
     roi_choice = st.radio(
         "ROI to draw",
-        ["Liquid ROI", "Pellet ROI", "Background ROI"],
+        ["Liquid ROI", "Pellet ROI", "Tube body mask"],
         horizontal=True,
         key=f"strip_roi_choice_{strip_uid}",
     )
-    updated_template, saved = _roi_editor_canvas(
-        representative_path,
-        roi_choice,
-        template,
-        key=f"strip_roi_canvas_{strip_uid}_{roi_choice}",
-    )
-    mask_template, mask_saved = _tube_body_mask_editor(
-        representative_path,
-        updated_template,
-        key=f"strip_tube_mask_{strip_uid}",
-        title="Strip-level conical tube body mask",
-    )
-    if mask_saved:
-        updated_template = mask_template
-        saved = True
+    if roi_choice == "Tube body mask":
+        updated_template, saved = _tube_body_mask_editor(
+            representative_path,
+            template,
+            key=f"strip_tube_mask_{strip_uid}",
+            title="Strip-level tube body polygon mask",
+        )
+    else:
+        updated_template, saved = _roi_editor_canvas(
+            representative_path,
+            roi_choice,
+            template,
+            key=f"strip_roi_canvas_{strip_uid}_{roi_choice}",
+        )
     if saved:
         updated_template["strip_uid"] = strip_uid
         updated_template["date"] = date_value
@@ -1948,23 +2387,24 @@ def roi_template_editor(
         )
         override_choice = st.radio(
             "Override ROI to draw",
-            ["Liquid ROI", "Pellet ROI", "Background ROI"],
+            ["Liquid ROI", "Pellet ROI", "Tube body mask"],
             horizontal=True,
             key=f"override_roi_choice_{strip_uid}_{selected_position}",
         )
-        override_template, override_saved = _roi_editor_canvas(
-            selected_crop,
-            override_choice,
-            override_template,
-            key=f"override_roi_canvas_{strip_uid}_{selected_position}_{override_choice}",
-        )
-        override_template, override_mask_saved = _tube_body_mask_editor(
-            selected_crop,
-            override_template,
-            key=f"override_tube_mask_{strip_uid}_{selected_position}",
-            title="Tube-specific conical mask override",
-        )
-        override_saved = override_saved or override_mask_saved
+        if override_choice == "Tube body mask":
+            override_template, override_saved = _tube_body_mask_editor(
+                selected_crop,
+                override_template,
+                key=f"override_tube_mask_{strip_uid}_{selected_position}",
+                title="Tube-specific tube body polygon mask",
+            )
+        else:
+            override_template, override_saved = _roi_editor_canvas(
+                selected_crop,
+                override_choice,
+                override_template,
+                key=f"override_roi_canvas_{strip_uid}_{selected_position}_{override_choice}",
+            )
         if override_saved:
             override_template["strip_uid"] = strip_uid
             override_template["date"] = date_value
@@ -2079,6 +2519,7 @@ def page_home() -> None:
         "Scoring",
         "Training / Model Builder",
         "Clinical Prediction",
+        "Delete Strip Data",
         "Settings",
     ]
     for row_start in range(0, len(page_labels), 3):
@@ -2415,23 +2856,24 @@ def render_tube_roi_override_editor(row: pd.Series | dict, base_template: dict |
     st.markdown("**Tube ROI override editor**")
     roi_choice = st.radio(
         "ROI to draw for this tube",
-        ["Liquid ROI", "Pellet ROI", "Background ROI"],
+        ["Liquid ROI", "Pellet ROI", "Tube body mask"],
         horizontal=True,
         key=f"annotation_override_choice_{sample_id}",
     )
-    updated_template, saved = _roi_editor_canvas(
-        crop_path,
-        roi_choice,
-        template,
-        key=f"annotation_override_canvas_{sample_id}_{roi_choice}",
-    )
-    updated_template, mask_saved = _tube_body_mask_editor(
-        crop_path,
-        updated_template,
-        key=f"annotation_tube_mask_{sample_id}",
-        title="Tube-specific conical mask override",
-    )
-    saved = saved or mask_saved
+    if roi_choice == "Tube body mask":
+        updated_template, saved = _tube_body_mask_editor(
+            crop_path,
+            template,
+            key=f"annotation_tube_mask_{sample_id}",
+            title="Tube-specific tube body polygon mask",
+        )
+    else:
+        updated_template, saved = _roi_editor_canvas(
+            crop_path,
+            roi_choice,
+            template,
+            key=f"annotation_override_canvas_{sample_id}_{roi_choice}",
+        )
     if saved:
         updated_template["date"] = date_value
         updated_template["strip_uid"] = strip_uid
@@ -2602,10 +3044,7 @@ def page_feature_extraction() -> None:
 
     st.write("Extract interpretable dye-release features from saved Liquid/Pellet ROIs and generate ROI QC overlays.")
     strip_options = strip_options_from_frame(manifest)
-    label_to_uid = dict(zip(strip_options["label"], strip_options["strip_uid"]))
-    all_labels = strip_options["label"].tolist()
-    selected_labels = st.multiselect("Select strips for feature extraction/scoring", all_labels, default=all_labels)
-    selected_strips = [label_to_uid[label] for label in selected_labels]
+    selected_strips = strip_checkbox_selector("Select strips for feature extraction/scoring", strip_options, "feature_strip_select")
     selected_manifest = filter_by_strip_uids(manifest, selected_strips) if selected_strips else manifest.iloc[0:0].copy()
     st.caption(f"Selected {len(selected_strips)} strip(s), {len(selected_manifest)} tube row(s).")
     missing_rois = missing_roi_template_rows(selected_manifest)
@@ -2784,10 +3223,7 @@ def page_scoring() -> None:
         return
 
     strip_options = strip_options_from_frame(features)
-    label_to_uid = dict(zip(strip_options["label"], strip_options["strip_uid"]))
-    all_labels = strip_options["label"].tolist()
-    selected_labels = st.multiselect("Select strips to score", all_labels, default=all_labels)
-    selected_strips = [label_to_uid[label] for label in selected_labels]
+    selected_strips = strip_checkbox_selector("Select strips to score", strip_options, "scoring_strip_select")
     selected_feature_rows = _score_selection_summary(features, selected_strips)
     counts = _selected_score_counts(selected_feature_rows)
     stat_cols = st.columns(5)
@@ -2921,15 +3357,11 @@ def page_training() -> None:
         return
 
     strip_options = strip_options_from_frame(labeled)
-    label_to_uid = dict(zip(strip_options["label"], strip_options["strip_uid"]))
-    all_strip_labels = strip_options["label"].tolist()
-    selected_strip_labels = st.multiselect(
+    selected_strip_uids = strip_checkbox_selector(
         "Training strips",
-        all_strip_labels,
-        default=all_strip_labels,
-        help="The label shows date | group_id | set_id | strip_id. Internally training uses strip_uid.",
+        strip_options,
+        "training_strip_select",
     )
-    selected_strip_uids = [label_to_uid[label] for label in selected_strip_labels]
     labeled = filter_by_strip_uids(labeled, selected_strip_uids) if selected_strip_uids else labeled.iloc[0:0].copy()
 
     group_options = [column for column in ["strip_uid", "set_id", "group_id", "date"] if column in labeled.columns]
@@ -2944,12 +3376,28 @@ def page_training() -> None:
     for message in messages:
         st.warning(message)
 
-    labeled["label"] = labeled.apply(
-        lambda r: f"{r['sample_id']} | role={r['role']} | target={int(r['target_label'])} | group={r.get(group_col, '')}",
-        axis=1,
+    strip_label_map = dict(zip(strip_options["strip_uid"].astype(str), strip_options["label"].astype(str)))
+    sample_select_table = labeled.copy()
+    sample_select_table["use"] = True
+    sample_select_table["strip_label"] = sample_select_table.get("strip_uid", pd.Series("", index=sample_select_table.index)).astype(str).map(strip_label_map).fillna("")
+    sample_columns = [
+        column
+        for column in ["use", "sample_id", "strip_label", "tube_position", "role", "target_label", group_col]
+        if column in sample_select_table.columns
+    ]
+    edited_samples = st.data_editor(
+        sample_select_table[sample_columns],
+        hide_index=True,
+        use_container_width=True,
+        key=f"training_sample_selector_{group_col}",
+        column_config={
+            "use": st.column_config.CheckboxColumn("Use", default=True),
+            "sample_id": st.column_config.TextColumn("Sample ID", disabled=True),
+            "strip_label": st.column_config.TextColumn("Strip", disabled=True),
+            "target_label": st.column_config.NumberColumn("Target", disabled=True),
+        },
     )
-    selected_labels = st.multiselect("Samples to use for training", labeled["label"].tolist(), default=labeled["label"].tolist())
-    selected_sample_ids = labeled.loc[labeled["label"].isin(selected_labels), "sample_id"].tolist()
+    selected_sample_ids = edited_samples.loc[edited_samples["use"], "sample_id"].astype(str).tolist()
     selected_rows = labeled[labeled["sample_id"].isin(selected_sample_ids)].copy()
     selected_label_counts = selected_rows["target_label"].value_counts()
     selected_group_count = selected_rows[group_col].nunique() if group_col in selected_rows.columns else 0
@@ -3306,6 +3754,81 @@ def page_predict_clinical_strip() -> None:
             st.success(f"Saved predictions to {prediction_path}")
 
 
+def page_delete_strip_data() -> None:
+    page_header("Delete Strip Data", "Preview and remove selected strip instances from the current local project.")
+    st.warning(
+        "This deletes selected strip data from CSV exports, app.db, and referenced local image/QC files. "
+        "Trained model files and training reports are not deleted automatically, but they may have been trained with deleted strips."
+    )
+    delete_context = load_strip_delete_context()
+    strip_options = all_strip_options_for_delete(delete_context)
+    if strip_options.empty:
+        st.info("No strip data are available to delete.")
+        return
+
+    selected_uids = []
+    st.subheader("Choose Strips")
+    st.caption("Each checkbox is one strip instance. The visible strip_id may repeat, but deletion uses strip_uid.")
+    col_a, col_b = st.columns(2)
+    if col_a.button("Select all for deletion", key="delete_select_all"):
+        for uid in strip_options["strip_uid"].astype(str):
+            st.session_state[f"delete_strip_{uid}"] = True
+        st.rerun()
+    if col_b.button("Clear deletion selection", key="delete_clear_all"):
+        for uid in strip_options["strip_uid"].astype(str):
+            st.session_state[f"delete_strip_{uid}"] = False
+        st.rerun()
+
+    preview_cache = {}
+    for _, option in strip_options.iterrows():
+        uid = str(option["strip_uid"])
+        label = str(option["label"])
+        key = f"delete_strip_{uid}"
+        if key not in st.session_state:
+            st.session_state[key] = False
+        checked = st.checkbox(label, key=key)
+        data = collect_strip_delete_data(uid, delete_context)
+        preview_cache[uid] = data
+        preview_strip_delete_card(option, data)
+        if checked:
+            selected_uids.append(uid)
+
+    if selected_uids:
+        selected_samples = sorted({sample_id for uid in selected_uids for sample_id in preview_cache[uid]["sample_ids"]})
+        selected_files = sorted({file for uid in selected_uids for file in preview_cache[uid]["existing_files"]})
+        st.subheader("Deletion Summary")
+        cols = st.columns(4)
+        cols[0].metric("Selected strips", len(selected_uids))
+        cols[1].metric("Affected samples", len(selected_samples))
+        cols[2].metric("Files to delete", len(selected_files))
+        cols[3].metric("DB/CSV scope", "strip_uid")
+        st.dataframe(
+            strip_options[strip_options["strip_uid"].astype(str).isin(set(selected_uids))][["label", "strip_uid"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("Choose one or more strips above to enable deletion.")
+
+    confirm_text = st.text_input("Type DELETE to enable deletion", key="delete_strip_confirm_text")
+    confirm_ack = st.checkbox(
+        "I understand selected strip images, crops, ROI metadata, features, scores, and predictions will be removed.",
+        key="delete_strip_confirm_ack",
+    )
+    delete_enabled = bool(selected_uids) and confirm_text.strip() == "DELETE" and confirm_ack
+    if st.button("Delete selected strip data", type="primary", disabled=not delete_enabled):
+        summary = delete_selected_strip_data(selected_uids)
+        for key in list(st.session_state.keys()):
+            if key.startswith("delete_strip_") or key.startswith("edit_roi_") or key == "current_strip":
+                st.session_state.pop(key, None)
+        st.success(
+            f"Deleted {summary['strip_count']} strip(s), {summary['sample_count']} sample(s), "
+            f"and {summary['deleted_files']} referenced file(s)."
+        )
+        st.json(summary["removed_rows"])
+        st.rerun()
+
+
 def page_settings_server() -> None:
     page_header("Settings / Project")
     config = load_app_config()
@@ -3537,6 +4060,8 @@ def main() -> None:
         page_training()
     elif page == "Clinical Prediction":
         page_predict_clinical_strip()
+    elif page == "Delete Strip Data":
+        page_delete_strip_data()
     elif page == "Settings":
         page_settings_server()
 

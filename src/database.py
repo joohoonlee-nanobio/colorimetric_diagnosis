@@ -266,6 +266,122 @@ def _primary_key_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})") if int(row["pk"] or 0) > 0}
 
 
+def prune_legacy_duplicate_records(db_path: str | Path) -> dict[str, int]:
+    """Remove pre-strip_uid duplicate DB rows after migrating dependent records."""
+    counts = {
+        "legacy_strips": 0,
+        "legacy_tubes": 0,
+        "remapped_samples": 0,
+        "deleted_dependent_rows": 0,
+    }
+    with get_connection(db_path) as conn:
+        pairs = conn.execute(
+            """
+            SELECT
+                old.strip_uid AS old_uid,
+                old.strip_id AS old_strip_id,
+                canonical.strip_uid AS canonical_uid,
+                canonical.strip_id AS canonical_strip_id
+            FROM strips old
+            JOIN strips canonical
+                ON COALESCE(old.raw_image_path, '') <> ''
+               AND old.raw_image_path = canonical.raw_image_path
+               AND old.rowid <> canonical.rowid
+            WHERE
+                (
+                    instr(COALESCE(old.strip_uid, ''), '__') > 0
+                    OR instr(COALESCE(old.strip_id, ''), '__') > 0
+                    OR COALESCE(old.group_id, '') = ''
+                )
+                AND instr(COALESCE(canonical.strip_uid, ''), '__') = 0
+                AND COALESCE(canonical.group_id, '') <> ''
+            """
+        ).fetchall()
+        by_old_uid: dict[str, sqlite3.Row] = {}
+        for row in pairs:
+            old_uid = _stripped(row["old_uid"], _stripped(row["old_strip_id"]))
+            if old_uid:
+                by_old_uid[old_uid] = row
+        if not by_old_uid:
+            return counts
+
+        sample_map: dict[str, tuple[str, str, str]] = {}
+        for old_uid, row in by_old_uid.items():
+            old_keys = [old_uid, _stripped(row["old_strip_id"], old_uid)]
+            canonical_uid = _stripped(row["canonical_uid"])
+            canonical_strip_id = _stripped(row["canonical_strip_id"], canonical_uid)
+            placeholders = ",".join("?" for _ in old_keys)
+            rows = conn.execute(
+                f"""
+                SELECT old.sample_id AS old_sample_id, canonical.sample_id AS canonical_sample_id
+                FROM tubes old
+                JOIN tubes canonical
+                    ON COALESCE(old.crop_image_path, '') <> ''
+                   AND old.crop_image_path = canonical.crop_image_path
+                   AND old.sample_id <> canonical.sample_id
+                WHERE (old.strip_uid IN ({placeholders}) OR old.strip_id IN ({placeholders}))
+                  AND canonical.strip_uid = ?
+                """,
+                [*old_keys, *old_keys, canonical_uid],
+            ).fetchall()
+            for sample_row in rows:
+                sample_map[str(sample_row["old_sample_id"])] = (
+                    str(sample_row["canonical_sample_id"]),
+                    canonical_uid,
+                    canonical_strip_id,
+                )
+
+        for old_sample_id, (canonical_sample_id, canonical_uid, canonical_strip_id) in sample_map.items():
+            for table in ["image_features", "image_scores", "tube_roi_overrides"]:
+                existing = conn.execute(
+                    f"SELECT 1 FROM {table} WHERE sample_id = ? LIMIT 1",
+                    (canonical_sample_id,),
+                ).fetchone()
+                if existing:
+                    cursor = conn.execute(f"DELETE FROM {table} WHERE sample_id = ?", (old_sample_id,))
+                    counts["deleted_dependent_rows"] += cursor.rowcount if cursor.rowcount > 0 else 0
+                else:
+                    cursor = conn.execute(
+                        f"UPDATE {table} SET sample_id = ? WHERE sample_id = ?",
+                        (canonical_sample_id, old_sample_id),
+                    )
+                    if cursor.rowcount > 0:
+                        counts["remapped_samples"] += cursor.rowcount
+            conn.execute(
+                """
+                UPDATE predictions
+                SET sample_id = ?, strip_uid = ?, strip_id = ?
+                WHERE sample_id = ?
+                """,
+                (canonical_sample_id, canonical_uid, canonical_strip_id, old_sample_id),
+            )
+
+        for old_uid, row in by_old_uid.items():
+            old_keys = [old_uid, _stripped(row["old_strip_id"], old_uid)]
+            canonical_uid = _stripped(row["canonical_uid"])
+            canonical_strip_id = _stripped(row["canonical_strip_id"], canonical_uid)
+            placeholders = ",".join("?" for _ in old_keys)
+            conn.execute(
+                f"""
+                UPDATE color_corrections
+                SET strip_uid = ?, strip_id = ?
+                WHERE strip_uid IN ({placeholders}) OR strip_id IN ({placeholders})
+                """,
+                [canonical_uid, canonical_strip_id, *old_keys, *old_keys],
+            )
+            cursor = conn.execute(
+                f"DELETE FROM tubes WHERE strip_uid IN ({placeholders}) OR strip_id IN ({placeholders})",
+                [*old_keys, *old_keys],
+            )
+            counts["legacy_tubes"] += cursor.rowcount if cursor.rowcount > 0 else 0
+            cursor = conn.execute(
+                f"DELETE FROM strips WHERE strip_uid IN ({placeholders}) OR strip_id IN ({placeholders})",
+                [*old_keys, *old_keys],
+            )
+            counts["legacy_strips"] += cursor.rowcount if cursor.rowcount > 0 else 0
+    return counts
+
+
 def _stripped(value: Any, fallback: str = "") -> str:
     value = _clean_value(value)
     if value in (None, ""):
@@ -833,11 +949,14 @@ def _write_zip_tree(
     source: Path,
     arcname: str,
     skip_path: Path | None = None,
+    skip_project_bundles: bool = False,
 ) -> None:
     if not source.exists():
         return
     if source.is_file():
         if skip_path and source.resolve() == skip_path.resolve():
+            return
+        if skip_project_bundles and source.suffix.lower() == ".zip":
             return
         zf.write(source, arcname)
         return
@@ -845,6 +964,10 @@ def _write_zip_tree(
         if path.is_dir():
             continue
         if skip_path and path.resolve() == skip_path.resolve():
+            continue
+        if skip_project_bundles and path.suffix.lower() == ".zip":
+            continue
+        if path.name == ".startup_sync_complete.json":
             continue
         zf.write(path, str(Path(arcname) / path.relative_to(source)).replace("\\", "/"))
 
@@ -857,6 +980,7 @@ def export_project_bundle(
     project_root = Path(project_root)
     db_path = Path(db_path or project_root / "app.db")
     init_db(db_path)
+    prune_legacy_duplicate_records(db_path)
     if zip_path is None:
         zip_path = project_root / "outputs" / "reports" / f"project_bundle_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
     zip_path = Path(zip_path)
@@ -872,10 +996,16 @@ def export_project_bundle(
             "assets/roi_qc",
             "models",
             "outputs/plots",
-            "outputs/reports",
             "config",
         ]:
             _write_zip_tree(zf, project_root / folder, folder, skip_path=zip_path)
+        _write_zip_tree(
+            zf,
+            project_root / "outputs/reports",
+            "outputs/reports",
+            skip_path=zip_path,
+            skip_project_bundles=True,
+        )
         for name in ["README.md", "requirements.txt"]:
             candidate = app_root / name
             if candidate.exists():
@@ -900,6 +1030,7 @@ def import_project_bundle(zip_file: str | Path, destination_dir: str | Path) -> 
     if not db_path.exists():
         raise FileNotFoundError("Imported bundle does not contain app.db.")
     init_db(db_path)
+    prune_legacy_duplicate_records(db_path)
     return load_project_summary(db_path, destination_dir)
 
 
