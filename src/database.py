@@ -230,6 +230,41 @@ def init_db(db_path: str | Path) -> None:
                 FOREIGN KEY(model_id) REFERENCES model_registry(model_id),
                 FOREIGN KEY(sample_id) REFERENCES tubes(sample_id)
             );
+
+            CREATE TABLE IF NOT EXISTS mask_records (
+                mask_id TEXT PRIMARY KEY,
+                sample_id TEXT,
+                strip_uid TEXT,
+                mask_type TEXT,
+                mask_path TEXT,
+                mask_status TEXT,
+                annotation_status TEXT,
+                created_by TEXT,
+                model_version TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                FOREIGN KEY(sample_id) REFERENCES tubes(sample_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS mask_features (
+                sample_id TEXT PRIMARY KEY,
+                feature_json TEXT,
+                feature_status TEXT,
+                created_at TEXT,
+                FOREIGN KEY(sample_id) REFERENCES tubes(sample_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS mask_scores (
+                sample_id TEXT PRIMARY KEY,
+                mask_based_release_score REAL,
+                upper_lower_density_ratio REAL,
+                hydrogel_area_fraction REAL,
+                valid_liquid_area_fraction REAL,
+                qc_flags_json TEXT,
+                score_status TEXT,
+                created_at TEXT,
+                FOREIGN KEY(sample_id) REFERENCES tubes(sample_id)
+            );
             """
         )
         _ensure_column(conn, "roi_templates", "tube_body_mask_json", "TEXT")
@@ -244,10 +279,57 @@ def init_db(db_path: str | Path) -> None:
         _ensure_column(conn, "tubes", "date", "TEXT")
         _ensure_column(conn, "tubes", "group_id", "TEXT")
         _ensure_column(conn, "tubes", "set_id", "TEXT")
+        _ensure_column(conn, "tubes", "analysis_crop_path", "TEXT")
         _ensure_column(conn, "color_corrections", "strip_uid", "TEXT")
         _ensure_column(conn, "roi_templates", "strip_uid", "TEXT")
+        _ensure_column(conn, "training_runs", "workflow_type", "TEXT")
         _ensure_column(conn, "training_runs", "selected_strip_uids_json", "TEXT")
+        _ensure_column(conn, "model_registry", "workflow_type", "TEXT")
+        _ensure_column(conn, "model_registry", "feature_set_name", "TEXT")
+        _ensure_column(conn, "model_registry", "selected_features_json", "TEXT")
         _ensure_column(conn, "predictions", "strip_uid", "TEXT")
+        _ensure_column(conn, "mask_records", "strip_uid", "TEXT")
+        _ensure_column(conn, "mask_records", "annotation_status", "TEXT")
+        _ensure_column(conn, "mask_records", "created_by", "TEXT")
+        _ensure_column(conn, "mask_records", "model_version", "TEXT")
+        _ensure_column(conn, "mask_records", "updated_at", "TEXT")
+        _ensure_column(conn, "mask_features", "feature_status", "TEXT")
+        _ensure_column(conn, "mask_scores", "score_status", "TEXT")
+        _ensure_column(conn, "mask_scores", "area_balanced_release_score", "REAL")
+        _ensure_column(conn, "mask_scores", "upper_blue_density", "REAL")
+        _ensure_column(conn, "mask_scores", "lower_blue_density", "REAL")
+        _ensure_column(conn, "mask_scores", "balanced_upper_blue_density", "REAL")
+        _ensure_column(conn, "mask_scores", "balanced_lower_blue_density", "REAL")
+        _ensure_column(conn, "mask_scores", "valid_upper_area", "REAL")
+        _ensure_column(conn, "mask_scores", "valid_lower_area", "REAL")
+        _ensure_column(conn, "mask_scores", "final_upper_area", "REAL")
+        _ensure_column(conn, "mask_scores", "final_lower_area", "REAL")
+        _ensure_column(conn, "mask_scores", "area_balance_scale", "REAL")
+        _ensure_column(conn, "mask_scores", "insufficient_area_flag", "INTEGER")
+        for column in [
+            "valid_liquid_blue_density",
+            "liquid_B_ratio",
+            "liquid_blue_area_fraction",
+            "liquid_deltaE_vs_NTC",
+            "liquid_blue_p50",
+            "liquid_blue_p75",
+            "liquid_blue_p90",
+            "hydrogel_blue_density",
+            "release_retention_ratio",
+            "log_release_retention_ratio",
+            "liquid_blue_fraction",
+            "area_matched_liquid_blue_density",
+            "area_matched_liquid_hydrogel_blue_ratio",
+            "area_matched_liquid_B_ratio",
+            "hydrogel_B_ratio",
+            "area_matched_liquid_minus_hydrogel_B_ratio",
+            "deltaE_area_matched_liquid_vs_hydrogel",
+            "liquid_only_composite_score",
+            "hydrogel_referenced_release_score",
+            "combined_liquid_release_score",
+        ]:
+            _ensure_column(conn, "mask_scores", column, "REAL")
+        _ensure_column(conn, "mask_scores", "mask_composite_normalization", "TEXT")
         conn.execute("UPDATE strips SET strip_uid = strip_id WHERE (strip_uid IS NULL OR strip_uid = '')")
         conn.execute("UPDATE strips SET display_strip_id = strip_id WHERE (display_strip_id IS NULL OR display_strip_id = '')")
         conn.execute("UPDATE tubes SET strip_uid = strip_id WHERE (strip_uid IS NULL OR strip_uid = '')")
@@ -748,6 +830,7 @@ def save_training_run(
     validation_method: str,
     group_column: str,
     metrics: dict,
+    workflow_type: str = "mask_based",
     selected_strip_uids: list[str] | None = None,
     notes: str = "",
 ) -> str:
@@ -757,13 +840,14 @@ def save_training_run(
         conn.execute(
             """
             INSERT INTO training_runs (
-                training_id, model_type, feature_set_name, feature_columns_json,
+                training_id, model_type, workflow_type, feature_set_name, feature_columns_json,
                 target_column, validation_method, group_column, selected_strip_uids_json,
                 metrics_json, created_at, notes
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(training_id) DO UPDATE SET
                 model_type=excluded.model_type,
+                workflow_type=excluded.workflow_type,
                 feature_set_name=excluded.feature_set_name,
                 feature_columns_json=excluded.feature_columns_json,
                 target_column=excluded.target_column,
@@ -776,6 +860,7 @@ def save_training_run(
             (
                 training_id,
                 model_type,
+                workflow_type,
                 feature_set_name,
                 _json(feature_columns),
                 target_column,
@@ -797,6 +882,9 @@ def save_model_record(
     training_id: str,
     model_type: str,
     model_path: Any,
+    workflow_type: str = "mask_based",
+    feature_set_name: str = "",
+    selected_features: list[str] | None = None,
     selected_features_path: Any = "",
     training_report_path: Any = "",
     is_active: bool = True,
@@ -810,13 +898,17 @@ def save_model_record(
         conn.execute(
             """
             INSERT INTO model_registry (
-                model_id, training_id, model_type, model_path, selected_features_path,
+                model_id, training_id, model_type, workflow_type, feature_set_name,
+                selected_features_json, model_path, selected_features_path,
                 training_report_path, is_active, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(model_id) DO UPDATE SET
                 training_id=excluded.training_id,
                 model_type=excluded.model_type,
+                workflow_type=excluded.workflow_type,
+                feature_set_name=excluded.feature_set_name,
+                selected_features_json=excluded.selected_features_json,
                 model_path=excluded.model_path,
                 selected_features_path=excluded.selected_features_path,
                 training_report_path=excluded.training_report_path,
@@ -826,6 +918,9 @@ def save_model_record(
                 model_id,
                 training_id,
                 model_type,
+                workflow_type,
+                feature_set_name,
+                _json(selected_features or []),
                 _rel_path(model_path, project_root),
                 _rel_path(selected_features_path, project_root),
                 _rel_path(training_report_path, project_root),
@@ -889,6 +984,253 @@ def save_prediction_result(
     return prediction_id
 
 
+def save_mask_record(
+    db_path: str | Path,
+    *,
+    sample_id: str,
+    strip_uid: str,
+    mask_type: str,
+    mask_path: Any,
+    mask_status: str = "auto",
+    annotation_status: str = "",
+    created_by: str = "rule_based",
+    model_version: str = "",
+    project_root: str | Path | None = None,
+    mask_id: str | None = None,
+) -> str:
+    init_db(db_path)
+    mask_id = mask_id or f"{sample_id}_{mask_type}"
+    now = _now()
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO mask_records (
+                mask_id, sample_id, strip_uid, mask_type, mask_path, mask_status,
+                annotation_status, created_by, model_version, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mask_id) DO UPDATE SET
+                sample_id=excluded.sample_id,
+                strip_uid=excluded.strip_uid,
+                mask_type=excluded.mask_type,
+                mask_path=excluded.mask_path,
+                mask_status=excluded.mask_status,
+                annotation_status=excluded.annotation_status,
+                created_by=excluded.created_by,
+                model_version=excluded.model_version,
+                updated_at=excluded.updated_at
+            """,
+            (
+                mask_id,
+                sample_id,
+                strip_uid,
+                mask_type,
+                _rel_path(mask_path, project_root),
+                mask_status,
+                annotation_status,
+                created_by,
+                model_version,
+                now,
+                now,
+            ),
+        )
+    return mask_id
+
+
+def save_mask_features(db_path: str | Path, *, sample_id: str, feature_values: dict) -> None:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO mask_features (sample_id, feature_json, feature_status, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(sample_id) DO UPDATE SET
+                feature_json=excluded.feature_json,
+                feature_status=excluded.feature_status,
+                created_at=excluded.created_at
+            """,
+            (sample_id, _json(feature_values), "computed", _now()),
+        )
+
+
+def save_mask_scores(
+    db_path: str | Path,
+    *,
+    sample_id: str,
+    mask_based_release_score: Any = None,
+    area_balanced_release_score: Any = None,
+    upper_lower_density_ratio: Any = None,
+    hydrogel_area_fraction: Any = None,
+    valid_liquid_area_fraction: Any = None,
+    upper_blue_density: Any = None,
+    lower_blue_density: Any = None,
+    balanced_upper_blue_density: Any = None,
+    balanced_lower_blue_density: Any = None,
+    valid_upper_area: Any = None,
+    valid_lower_area: Any = None,
+    final_upper_area: Any = None,
+    final_lower_area: Any = None,
+    area_balance_scale: Any = None,
+    insufficient_area_flag: Any = None,
+    valid_liquid_blue_density: Any = None,
+    liquid_B_ratio: Any = None,
+    liquid_blue_area_fraction: Any = None,
+    liquid_deltaE_vs_NTC: Any = None,
+    liquid_blue_p50: Any = None,
+    liquid_blue_p75: Any = None,
+    liquid_blue_p90: Any = None,
+    hydrogel_blue_density: Any = None,
+    release_retention_ratio: Any = None,
+    log_release_retention_ratio: Any = None,
+    liquid_blue_fraction: Any = None,
+    area_matched_liquid_blue_density: Any = None,
+    area_matched_liquid_hydrogel_blue_ratio: Any = None,
+    area_matched_liquid_B_ratio: Any = None,
+    hydrogel_B_ratio: Any = None,
+    area_matched_liquid_minus_hydrogel_B_ratio: Any = None,
+    deltaE_area_matched_liquid_vs_hydrogel: Any = None,
+    liquid_only_composite_score: Any = None,
+    hydrogel_referenced_release_score: Any = None,
+    combined_liquid_release_score: Any = None,
+    mask_composite_normalization: Any = "",
+    qc_flags: Any = None,
+) -> None:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO mask_scores (
+                sample_id, mask_based_release_score, upper_lower_density_ratio,
+                hydrogel_area_fraction, valid_liquid_area_fraction, qc_flags_json, score_status, created_at,
+                area_balanced_release_score, upper_blue_density, lower_blue_density,
+                balanced_upper_blue_density, balanced_lower_blue_density, valid_upper_area,
+                valid_lower_area, final_upper_area, final_lower_area, area_balance_scale,
+                insufficient_area_flag, valid_liquid_blue_density, liquid_B_ratio,
+                liquid_blue_area_fraction, liquid_deltaE_vs_NTC, liquid_blue_p50,
+                liquid_blue_p75, liquid_blue_p90, hydrogel_blue_density,
+                release_retention_ratio, log_release_retention_ratio, liquid_blue_fraction,
+                area_matched_liquid_blue_density, area_matched_liquid_hydrogel_blue_ratio,
+                area_matched_liquid_B_ratio, hydrogel_B_ratio,
+                area_matched_liquid_minus_hydrogel_B_ratio,
+                deltaE_area_matched_liquid_vs_hydrogel, liquid_only_composite_score,
+                hydrogel_referenced_release_score, combined_liquid_release_score,
+                mask_composite_normalization
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sample_id) DO UPDATE SET
+                mask_based_release_score=excluded.mask_based_release_score,
+                upper_lower_density_ratio=excluded.upper_lower_density_ratio,
+                hydrogel_area_fraction=excluded.hydrogel_area_fraction,
+                valid_liquid_area_fraction=excluded.valid_liquid_area_fraction,
+                qc_flags_json=excluded.qc_flags_json,
+                score_status=excluded.score_status,
+                created_at=excluded.created_at,
+                area_balanced_release_score=excluded.area_balanced_release_score,
+                upper_blue_density=excluded.upper_blue_density,
+                lower_blue_density=excluded.lower_blue_density,
+                balanced_upper_blue_density=excluded.balanced_upper_blue_density,
+                balanced_lower_blue_density=excluded.balanced_lower_blue_density,
+                valid_upper_area=excluded.valid_upper_area,
+                valid_lower_area=excluded.valid_lower_area,
+                final_upper_area=excluded.final_upper_area,
+                final_lower_area=excluded.final_lower_area,
+                area_balance_scale=excluded.area_balance_scale,
+                insufficient_area_flag=excluded.insufficient_area_flag,
+                valid_liquid_blue_density=excluded.valid_liquid_blue_density,
+                liquid_B_ratio=excluded.liquid_B_ratio,
+                liquid_blue_area_fraction=excluded.liquid_blue_area_fraction,
+                liquid_deltaE_vs_NTC=excluded.liquid_deltaE_vs_NTC,
+                liquid_blue_p50=excluded.liquid_blue_p50,
+                liquid_blue_p75=excluded.liquid_blue_p75,
+                liquid_blue_p90=excluded.liquid_blue_p90,
+                hydrogel_blue_density=excluded.hydrogel_blue_density,
+                release_retention_ratio=excluded.release_retention_ratio,
+                log_release_retention_ratio=excluded.log_release_retention_ratio,
+                liquid_blue_fraction=excluded.liquid_blue_fraction,
+                area_matched_liquid_blue_density=excluded.area_matched_liquid_blue_density,
+                area_matched_liquid_hydrogel_blue_ratio=excluded.area_matched_liquid_hydrogel_blue_ratio,
+                area_matched_liquid_B_ratio=excluded.area_matched_liquid_B_ratio,
+                hydrogel_B_ratio=excluded.hydrogel_B_ratio,
+                area_matched_liquid_minus_hydrogel_B_ratio=excluded.area_matched_liquid_minus_hydrogel_B_ratio,
+                deltaE_area_matched_liquid_vs_hydrogel=excluded.deltaE_area_matched_liquid_vs_hydrogel,
+                liquid_only_composite_score=excluded.liquid_only_composite_score,
+                hydrogel_referenced_release_score=excluded.hydrogel_referenced_release_score,
+                combined_liquid_release_score=excluded.combined_liquid_release_score,
+                mask_composite_normalization=excluded.mask_composite_normalization
+            """,
+            (
+                sample_id,
+                _float_or_none(mask_based_release_score),
+                _float_or_none(upper_lower_density_ratio),
+                _float_or_none(hydrogel_area_fraction),
+                _float_or_none(valid_liquid_area_fraction),
+                _json(qc_flags or []),
+                "computed",
+                _now(),
+                _float_or_none(area_balanced_release_score),
+                _float_or_none(upper_blue_density),
+                _float_or_none(lower_blue_density),
+                _float_or_none(balanced_upper_blue_density),
+                _float_or_none(balanced_lower_blue_density),
+                _float_or_none(valid_upper_area),
+                _float_or_none(valid_lower_area),
+                _float_or_none(final_upper_area),
+                _float_or_none(final_lower_area),
+                _float_or_none(area_balance_scale),
+                1 if insufficient_area_flag else 0,
+                _float_or_none(valid_liquid_blue_density),
+                _float_or_none(liquid_B_ratio),
+                _float_or_none(liquid_blue_area_fraction),
+                _float_or_none(liquid_deltaE_vs_NTC),
+                _float_or_none(liquid_blue_p50),
+                _float_or_none(liquid_blue_p75),
+                _float_or_none(liquid_blue_p90),
+                _float_or_none(hydrogel_blue_density),
+                _float_or_none(release_retention_ratio),
+                _float_or_none(log_release_retention_ratio),
+                _float_or_none(liquid_blue_fraction),
+                _float_or_none(area_matched_liquid_blue_density),
+                _float_or_none(area_matched_liquid_hydrogel_blue_ratio),
+                _float_or_none(area_matched_liquid_B_ratio),
+                _float_or_none(hydrogel_B_ratio),
+                _float_or_none(area_matched_liquid_minus_hydrogel_B_ratio),
+                _float_or_none(deltaE_area_matched_liquid_vs_hydrogel),
+                _float_or_none(liquid_only_composite_score),
+                _float_or_none(hydrogel_referenced_release_score),
+                _float_or_none(combined_liquid_release_score),
+                str(mask_composite_normalization or ""),
+            ),
+        )
+
+
+def load_mask_records(db_path: str | Path) -> pd.DataFrame:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        return pd.read_sql_query("SELECT * FROM mask_records", conn)
+
+
+def load_mask_features(db_path: str | Path) -> pd.DataFrame:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        rows = pd.read_sql_query("SELECT sample_id, feature_json, feature_status, created_at FROM mask_features", conn)
+    if rows.empty:
+        return rows
+    records = []
+    for _, row in rows.iterrows():
+        values = json.loads(row.get("feature_json") or "{}")
+        values["sample_id"] = row["sample_id"]
+        values["feature_status"] = row.get("feature_status", "")
+        values["mask_feature_created_at"] = row.get("created_at", "")
+        records.append(values)
+    return pd.DataFrame(records)
+
+
+def load_mask_scores(db_path: str | Path) -> pd.DataFrame:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        return pd.read_sql_query("SELECT * FROM mask_scores", conn)
+
+
 def _table_count(conn: sqlite3.Connection, table: str) -> int:
     return int(conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"])
 
@@ -897,8 +1239,14 @@ def _missing_referenced_files(conn: sqlite3.Connection, project_root: str | Path
     checks: list[tuple[str, str]] = []
     for row in conn.execute("SELECT raw_image_path, corrected_image_path FROM strips"):
         checks.extend([("raw_image_path", row["raw_image_path"]), ("corrected_image_path", row["corrected_image_path"])])
-    for row in conn.execute("SELECT crop_image_path, roi_overlay_path FROM tubes"):
-        checks.extend([("crop_image_path", row["crop_image_path"]), ("roi_overlay_path", row["roi_overlay_path"])])
+    for row in conn.execute("SELECT crop_image_path, roi_overlay_path, analysis_crop_path FROM tubes"):
+        checks.extend(
+            [
+                ("crop_image_path", row["crop_image_path"]),
+                ("roi_overlay_path", row["roi_overlay_path"]),
+                ("analysis_crop_path", row["analysis_crop_path"]),
+            ]
+        )
     for row in conn.execute("SELECT model_path, selected_features_path, training_report_path FROM model_registry"):
         checks.extend(
             [
@@ -907,6 +1255,8 @@ def _missing_referenced_files(conn: sqlite3.Connection, project_root: str | Path
                 ("training_report_path", row["training_report_path"]),
             ]
         )
+    for row in conn.execute("SELECT mask_path FROM mask_records"):
+        checks.append(("mask_path", row["mask_path"]))
     missing = []
     for label, value in checks:
         if value and not _abs_path(value, project_root).exists():
@@ -923,6 +1273,9 @@ def load_project_summary(db_path: str | Path, project_root: str | Path | None = 
         tube_count = _table_count(conn, "tubes")
         feature_count = _table_count(conn, "image_features")
         score_count = _table_count(conn, "image_scores")
+        mask_record_count = _table_count(conn, "mask_records")
+        mask_feature_count = _table_count(conn, "mask_features")
+        mask_score_count = _table_count(conn, "mask_scores")
         return {
             "db_path": str(Path(db_path)),
             "project_root": str(project_root),
@@ -930,6 +1283,9 @@ def load_project_summary(db_path: str | Path, project_root: str | Path | None = 
             "tubes": tube_count,
             "feature_rows": feature_count,
             "score_rows": score_count,
+            "mask_records": mask_record_count,
+            "mask_feature_rows": mask_feature_count,
+            "mask_score_rows": mask_score_count,
             "training_runs": _table_count(conn, "training_runs"),
             "prediction_rows": _table_count(conn, "predictions"),
             "active_model": dict(active) if active else None,
@@ -956,7 +1312,7 @@ def _write_zip_tree(
     if source.is_file():
         if skip_path and source.resolve() == skip_path.resolve():
             return
-        if skip_project_bundles and source.suffix.lower() == ".zip":
+        if skip_project_bundles and source.suffix.lower() == ".zip" and source.name.startswith("project_bundle_"):
             return
         zf.write(source, arcname)
         return
@@ -965,7 +1321,7 @@ def _write_zip_tree(
             continue
         if skip_path and path.resolve() == skip_path.resolve():
             continue
-        if skip_project_bundles and path.suffix.lower() == ".zip":
+        if skip_project_bundles and path.suffix.lower() == ".zip" and path.name.startswith("project_bundle_"):
             continue
         if path.name == ".startup_sync_complete.json":
             continue
@@ -987,25 +1343,19 @@ def export_project_bundle(
     zip_path.parent.mkdir(parents=True, exist_ok=True)
 
     app_root = project_root.parent
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
         _write_zip_tree(zf, db_path, "app.db", skip_path=zip_path)
-        for folder in [
-            "assets/raw_images",
-            "assets/corrected_images",
-            "assets/cropped_tubes",
-            "assets/roi_qc",
-            "models",
-            "outputs/plots",
-            "config",
-        ]:
-            _write_zip_tree(zf, project_root / folder, folder, skip_path=zip_path)
-        _write_zip_tree(
-            zf,
-            project_root / "outputs/reports",
-            "outputs/reports",
-            skip_path=zip_path,
-            skip_project_bundles=True,
-        )
+        # Keep the bundle future-proof: assets contains every image/mask artifact, models contains
+        # diagnostic, crop, and segmentation models, and outputs/config hold reports plus CSV exports.
+        # Skipping project_bundle_*.zip prevents old exports from being recursively bundled again.
+        for folder in ["assets", "models", "outputs", "config"]:
+            _write_zip_tree(
+                zf,
+                project_root / folder,
+                folder,
+                skip_path=zip_path,
+                skip_project_bundles=True,
+            )
         for name in ["README.md", "requirements.txt"]:
             candidate = app_root / name
             if candidate.exists():
@@ -1118,6 +1468,29 @@ def export_csv_tables(db_path: str | Path, output_dir: str | Path) -> dict[str, 
             path = output_dir / "image_scores.csv"
             scores.to_csv(path, index=False)
             outputs["image_scores"] = str(path)
+
+        mask_records = pd.read_sql_query("SELECT * FROM mask_records", conn)
+        if not mask_records.empty:
+            path = output_dir / "mask_records.csv"
+            mask_records.to_csv(path, index=False)
+            outputs["mask_records"] = str(path)
+
+        mask_features = pd.read_sql_query("SELECT sample_id, feature_json FROM mask_features", conn)
+        if not mask_features.empty:
+            records = []
+            for _, row in mask_features.iterrows():
+                values = json.loads(row["feature_json"] or "{}")
+                values["sample_id"] = row["sample_id"]
+                records.append(values)
+            path = output_dir / "mask_features.csv"
+            pd.DataFrame(records).to_csv(path, index=False)
+            outputs["mask_features"] = str(path)
+
+        mask_scores = pd.read_sql_query("SELECT * FROM mask_scores", conn)
+        if not mask_scores.empty:
+            path = output_dir / "mask_scores.csv"
+            mask_scores.to_csv(path, index=False)
+            outputs["mask_scores"] = str(path)
 
         predictions = pd.read_sql_query("SELECT * FROM predictions", conn)
         if not predictions.empty:

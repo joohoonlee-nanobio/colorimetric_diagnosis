@@ -33,6 +33,28 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
 from src.composite_scoring import COMPOSITE_DERIVED_COLUMNS, apply_composite_score, fit_composite_score_spec
+from src.mask_scoring import MASK_DIAGNOSTIC_FEATURES
+
+
+MASK_REDUCED_FEATURE_COLUMNS = [
+    "valid_liquid_blue_density",
+    "liquid_B_ratio",
+    "liquid_blue_area_fraction",
+    "liquid_blue_p90",
+    "log_release_retention_ratio",
+    "liquid_blue_fraction",
+    "area_matched_liquid_hydrogel_blue_ratio",
+    "deltaE_area_matched_liquid_vs_hydrogel",
+]
+
+
+MASK_LOGISTIC_TOP_FEATURE_POOL = list(MASK_DIAGNOSTIC_FEATURES)
+
+
+TRAINING_EXCLUDED_ROLES = {
+    "Clinical Sample",
+    "Exclude",
+}
 
 
 NON_FEATURE_COLUMNS = {
@@ -63,10 +85,50 @@ NON_FEATURE_COLUMNS = {
     "score_qc_flags",
     "score_normalization",
     "tube_body_mask_used",
+    "mask_feature_created_at",
+    "mask_qc_flags",
+    "qc_flags_json",
     "effective_liquid_area",
     "effective_pellet_area",
     "effective_liquid_area_fraction",
     "effective_pellet_area_fraction",
+    "tube_body_area",
+    "hydrogel_area",
+    "valid_liquid_area",
+    "upper_candidate_area",
+    "lower_candidate_area",
+    "valid_upper_area",
+    "valid_lower_area",
+    "final_upper_area",
+    "final_lower_area",
+    "upper_scoring_area",
+    "lower_scoring_area",
+    "hydrogel_area_fraction",
+    "valid_liquid_area_fraction",
+    "area_balance_scale",
+    "insufficient_area_flag",
+    "upper_blue_signal",
+    "lower_blue_signal",
+    "balanced_upper_blue_signal",
+    "balanced_lower_blue_signal",
+    "valid_liquid_blue_signal",
+    "hydrogel_blue_signal",
+    "upper_blue_density",
+    "lower_blue_density",
+    "balanced_upper_blue_density",
+    "balanced_lower_blue_density",
+    "mask_based_release_score",
+    "area_balanced_release_score",
+    "upper_lower_density_ratio",
+    "hydrogel_centroid_x",
+    "hydrogel_centroid_y",
+    "hydrogel_vertical_extent",
+    "hydrogel_horizontal_extent",
+    "hydrogel_compactness",
+    "hydrogel_perimeter",
+    "hydrogel_eccentricity",
+    "hydrogel_solidity",
+    "mask_composite_normalization",
     *COMPOSITE_DERIVED_COLUMNS,
 }
 
@@ -94,14 +156,41 @@ def labeled_training_rows(table: pd.DataFrame) -> pd.DataFrame:
     if table.empty:
         return table
     df = table.copy()
-    df = df[df["role"] != "Exclude"]
+    if "role" in df.columns:
+        roles = df["role"].fillna("").astype(str).str.strip()
+        df = df[~roles.isin(TRAINING_EXCLUDED_ROLES)].copy()
     if "qc_status" in df.columns:
         df = df[df["qc_status"].fillna("").astype(str).str.lower() != "exclude"]
     df["target_label"] = pd.to_numeric(df["target_label"], errors="coerce")
     return df[df["target_label"].isin([0, 1])].copy()
 
 
-def candidate_feature_columns(table: pd.DataFrame) -> list[str]:
+def candidate_feature_columns(table: pd.DataFrame, preferred_columns: list[str] | None = None) -> list[str]:
+    columns = []
+    source_columns = preferred_columns if preferred_columns is not None else list(table.columns)
+    seen = set()
+    for column in source_columns:
+        if column in seen:
+            continue
+        seen.add(column)
+        if column not in table.columns:
+            continue
+        if preferred_columns is None and column in NON_FEATURE_COLUMNS:
+            continue
+        values = pd.to_numeric(table[column], errors="coerce")
+        if values.notna().any():
+            columns.append(column)
+    return columns
+
+
+def unavailable_feature_columns(table: pd.DataFrame, preferred_columns: list[str] | None = None) -> list[str]:
+    if preferred_columns is None:
+        return []
+    available = set(candidate_feature_columns(table, preferred_columns))
+    return [column for column in preferred_columns if column not in available]
+
+
+def all_candidate_feature_columns(table: pd.DataFrame) -> list[str]:
     columns = []
     for column in table.columns:
         if column in NON_FEATURE_COLUMNS:
@@ -121,7 +210,7 @@ def training_readiness(
     messages = []
     labeled = labeled_training_rows(table)
     if labeled.empty:
-        return False, ["No labeled NTC, Strong Positive Control, or Standard / Calibration rows found."]
+        return False, ["No labeled non-clinical controls or calibration rows found."]
     counts = labeled["target_label"].value_counts()
     for label in [0, 1]:
         if counts.get(label, 0) < min_per_class:
@@ -481,6 +570,25 @@ def _save_composite_score_table(df: pd.DataFrame, output_dir: Path) -> tuple[Pat
         "ntc_normalized_score",
         "normalized_score",
         "liquid_B_ratio",
+        "valid_liquid_blue_density",
+        "liquid_blue_area_fraction",
+        "liquid_deltaE_vs_NTC",
+        "liquid_blue_p50",
+        "liquid_blue_p75",
+        "liquid_blue_p90",
+        "hydrogel_blue_density",
+        "release_retention_ratio",
+        "log_release_retention_ratio",
+        "liquid_blue_fraction",
+        "area_matched_liquid_blue_density",
+        "area_matched_liquid_hydrogel_blue_ratio",
+        "area_matched_liquid_B_ratio",
+        "hydrogel_B_ratio",
+        "area_matched_liquid_minus_hydrogel_B_ratio",
+        "deltaE_area_matched_liquid_vs_hydrogel",
+        "liquid_only_composite_score",
+        "hydrogel_referenced_release_score",
+        "combined_liquid_release_score",
         "composite_score",
         "composite_score_learned",
         "qc_status",
@@ -497,31 +605,9 @@ def _save_logistic_explanation(
     feature_columns: list[str],
     output_dir: Path,
 ) -> tuple[dict[str, str], pd.DataFrame]:
-    classifier = logistic_model.named_steps.get("classifier")
-    scaler = logistic_model.named_steps.get("scaler")
-    if classifier is None or not hasattr(classifier, "coef_"):
+    table = _logistic_coefficients_table(logistic_model, feature_columns)
+    if table.empty:
         return {}, pd.DataFrame()
-
-    coefficients = np.asarray(classifier.coef_[0], dtype=float)
-    scales = np.asarray(getattr(scaler, "scale_", np.ones_like(coefficients)), dtype=float)
-    means = np.asarray(getattr(scaler, "mean_", np.zeros_like(coefficients)), dtype=float)
-    scales = np.where(scales == 0, 1.0, scales)
-    table = pd.DataFrame(
-        {
-            "feature": feature_columns,
-            "standardized_coefficient": coefficients,
-            "raw_unit_coefficient_estimate": coefficients / scales,
-            "training_feature_mean": means,
-            "training_feature_scale": scales,
-        }
-    )
-    table["absolute_standardized_coefficient"] = table["standardized_coefficient"].abs()
-    table["direction"] = np.where(
-        table["standardized_coefficient"] > 0,
-        "higher feature value pushes Target/Positive",
-        np.where(table["standardized_coefficient"] < 0, "higher feature value pushes No target/Negative", "no linear effect"),
-    )
-    table = table.sort_values("absolute_standardized_coefficient", ascending=False)
 
     csv_path = output_dir / "logistic_regression_coefficients.csv"
     table.to_csv(csv_path, index=False)
@@ -544,6 +630,44 @@ def _save_logistic_explanation(
         "logistic_coefficients_csv": str(csv_path),
         "logistic_coefficients_png": str(png_path),
     }, table
+
+
+def _logistic_coefficients_table(logistic_model: Pipeline, feature_columns: list[str]) -> pd.DataFrame:
+    classifier = logistic_model.named_steps.get("classifier")
+    scaler = logistic_model.named_steps.get("scaler")
+    if classifier is None or not hasattr(classifier, "coef_"):
+        return pd.DataFrame()
+
+    coefficients = np.asarray(classifier.coef_[0], dtype=float)
+    scales = np.asarray(getattr(scaler, "scale_", np.ones_like(coefficients)), dtype=float)
+    means = np.asarray(getattr(scaler, "mean_", np.zeros_like(coefficients)), dtype=float)
+    scales = np.where(scales == 0, 1.0, scales)
+    table = pd.DataFrame(
+        {
+            "feature": feature_columns,
+            "standardized_coefficient": coefficients,
+            "raw_unit_coefficient_estimate": coefficients / scales,
+            "training_feature_mean": means,
+            "training_feature_scale": scales,
+        }
+    )
+    table["absolute_standardized_coefficient"] = table["standardized_coefficient"].abs()
+    table["direction"] = np.where(
+        table["standardized_coefficient"] > 0,
+        "higher feature value pushes Target/Positive",
+        np.where(table["standardized_coefficient"] < 0, "higher feature value pushes No target/Negative", "no linear effect"),
+    )
+    table = table.sort_values("absolute_standardized_coefficient", ascending=False)
+    return table
+
+
+def _logistic_model() -> Pipeline:
+    return Pipeline(
+        [
+            ("scaler", StandardScaler()),
+            ("classifier", LogisticRegression(max_iter=2000, class_weight="balanced")),
+        ]
+    )
 
 
 def _save_composite_weight_table(
@@ -612,6 +736,13 @@ def train_feature_models(
     output_dir: str | Path,
     lower_probability_threshold: float = 0.4,
     upper_probability_threshold: float = 0.6,
+    random_forest_max_depth: int | None = None,
+    workflow_type: str = "mask_based",
+    feature_columns: list[str] | None = None,
+    feature_set_name: str | None = None,
+    logistic_top_feature_count: int | None = None,
+    force_logistic_regression: bool = False,
+    logistic_only: bool = False,
 ) -> dict:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -636,16 +767,40 @@ def train_feature_models(
     composite_spec = fit_composite_score_spec(df)
     df, composite_spec = apply_composite_score(df, composite_spec)
 
-    feature_columns = candidate_feature_columns(df)
-    if not feature_columns:
+    requested_feature_columns = list(feature_columns or [])
+    selected_feature_columns = candidate_feature_columns(df, requested_feature_columns or None)
+    missing_feature_columns = unavailable_feature_columns(df, requested_feature_columns)
+    resolved_feature_set_name = feature_set_name or (
+        "custom_selected_features" if requested_feature_columns else "all_eligible_numeric_features"
+    )
+    if not selected_feature_columns:
         raise ValueError("No numeric feature columns are available for training.")
 
-    x = df[feature_columns].apply(pd.to_numeric, errors="coerce")
-    medians = x.median(numeric_only=True).fillna(0.0)
-    x = x.fillna(medians)
     y = df["target_label"].astype(int).to_numpy()
     groups = df[group_col].astype(str).to_numpy()
     class_counts = df["target_label"].astype(int).value_counts().to_dict()
+    feature_selection_paths: dict[str, str] = {}
+    feature_selection_candidate_columns = list(selected_feature_columns)
+    selected_by_logistic_coefficients = False
+    if logistic_top_feature_count is not None:
+        top_count = int(np.clip(int(logistic_top_feature_count), 1, len(selected_feature_columns)))
+        selection_x = df[selected_feature_columns].apply(pd.to_numeric, errors="coerce")
+        selection_medians = selection_x.median(numeric_only=True).fillna(0.0)
+        selection_x = selection_x.fillna(selection_medians).fillna(0.0)
+        selection_model = _logistic_model()
+        selection_model.fit(selection_x, y)
+        selection_table = _logistic_coefficients_table(selection_model, selected_feature_columns).reset_index(drop=True)
+        selection_table.insert(0, "impact_rank", np.arange(1, len(selection_table) + 1))
+        selected_feature_columns = selection_table.head(top_count)["feature"].astype(str).tolist()
+        selection_table["selected_for_final_model"] = selection_table["feature"].isin(selected_feature_columns)
+        selection_csv = run_dir / "logistic_feature_selection_coefficients.csv"
+        selection_table.to_csv(selection_csv, index=False)
+        feature_selection_paths["logistic_feature_selection_coefficients_csv"] = str(selection_csv)
+        selected_by_logistic_coefficients = True
+
+    x = df[selected_feature_columns].apply(pd.to_numeric, errors="coerce")
+    medians = x.median(numeric_only=True).fillna(0.0)
+    x = x.fillna(medians)
     log_entries.append(
         {
             "time": _timestamp(),
@@ -654,22 +809,41 @@ def train_feature_models(
                 "n_samples": int(len(df)),
                 "class_counts": {str(key): int(value) for key, value in class_counts.items()},
                 "n_groups": int(df[group_col].nunique()),
-                "feature_count": len(feature_columns),
-                "feature_columns": feature_columns,
+                "feature_set_name": resolved_feature_set_name,
+                "feature_count": len(selected_feature_columns),
+                "feature_columns": selected_feature_columns,
+                "requested_feature_columns": requested_feature_columns,
+                "unavailable_feature_columns": missing_feature_columns,
+                "feature_selection_method": (
+                    "top_abs_standardized_logistic_coefficients"
+                    if selected_by_logistic_coefficients
+                    else "explicit_or_all_available_features"
+                ),
+                "feature_selection_candidate_columns": feature_selection_candidate_columns,
+                "logistic_top_feature_count": logistic_top_feature_count,
                 "excluded_metadata_columns": sorted(NON_FEATURE_COLUMNS),
             },
         }
     )
 
-    blue_release_score_col = next((column for column in ["blue_release_score", "raw_score"] if column in df.columns), x.columns[0])
-    blue_release_threshold = _score_threshold_model(
-        y,
-        df[blue_release_score_col],
-        blue_release_score_col,
-        "Blue-release-only threshold",
-        groups,
-        group_col,
-    )
+    blue_release_score_col = next((column for column in ["blue_release_score", "raw_score"] if column in df.columns), None)
+    if blue_release_score_col:
+        blue_release_threshold = _score_threshold_model(
+            y,
+            df[blue_release_score_col],
+            blue_release_score_col,
+            "Blue-release-only threshold",
+            groups,
+            group_col,
+        )
+    else:
+        blue_release_threshold = {
+            "model_label": "Blue-release-only threshold",
+            "score_column": "blue_release_score",
+            "threshold": np.nan,
+            "positive_direction": "score >= threshold",
+            **_classification_metrics(y, np.full(len(y), np.nan), 0.5),
+        }
     if "composite_score" in df.columns and pd.to_numeric(df["composite_score"], errors="coerce").notna().any():
         composite_threshold = _score_threshold_model(
             y,
@@ -687,6 +861,33 @@ def train_feature_models(
             "positive_direction": "score >= threshold",
             **_classification_metrics(y, np.full(len(y), np.nan), 0.5),
         }
+    def _threshold_for_column(column: str, label: str) -> dict:
+        if column in df.columns and pd.to_numeric(df[column], errors="coerce").notna().any():
+            return _score_threshold_model(y, df[column], column, label, groups, group_col)
+        return {
+            "model_label": label,
+            "score_column": column,
+            "threshold": np.nan,
+            "positive_direction": "score >= threshold",
+            **_classification_metrics(y, np.full(len(y), np.nan), 0.5),
+        }
+
+    mask_release_threshold = _threshold_for_column(
+        "mask_based_release_score",
+        "Mask-based release threshold",
+    )
+    liquid_only_threshold = _threshold_for_column(
+        "liquid_only_composite_score",
+        "Liquid-only composite threshold",
+    )
+    hydrogel_referenced_threshold = _threshold_for_column(
+        "hydrogel_referenced_release_score",
+        "Hydrogel-referenced release threshold",
+    )
+    combined_liquid_release_threshold = _threshold_for_column(
+        "combined_liquid_release_score",
+        "Combined liquid-release threshold",
+    )
     log_entries.append(
         {
             "time": _timestamp(),
@@ -702,35 +903,76 @@ def train_feature_models(
                     "threshold": composite_threshold.get("threshold"),
                     "positive_direction": composite_threshold.get("positive_direction"),
                 },
+                "mask_based_release_threshold": {
+                    "score_column": mask_release_threshold.get("score_column"),
+                    "threshold": mask_release_threshold.get("threshold"),
+                    "positive_direction": mask_release_threshold.get("positive_direction"),
+                },
+                "liquid_only_composite_score_threshold": {
+                    "score_column": liquid_only_threshold.get("score_column"),
+                    "threshold": liquid_only_threshold.get("threshold"),
+                    "positive_direction": liquid_only_threshold.get("positive_direction"),
+                },
+                "hydrogel_referenced_release_score_threshold": {
+                    "score_column": hydrogel_referenced_threshold.get("score_column"),
+                    "threshold": hydrogel_referenced_threshold.get("threshold"),
+                    "positive_direction": hydrogel_referenced_threshold.get("positive_direction"),
+                },
+                "combined_liquid_release_score_threshold": {
+                    "score_column": combined_liquid_release_threshold.get("score_column"),
+                    "threshold": combined_liquid_release_threshold.get("threshold"),
+                    "positive_direction": combined_liquid_release_threshold.get("positive_direction"),
+                },
             },
         }
     )
 
-    models = {
-        "logistic_regression": Pipeline(
-            [
-                ("scaler", StandardScaler()),
-                ("classifier", LogisticRegression(max_iter=2000, class_weight="balanced")),
-            ]
-        ),
-        "random_forest": RandomForestClassifier(
-            n_estimators=300,
-            random_state=42,
-            class_weight="balanced",
-            min_samples_leaf=2,
-        ),
-        "svm": Pipeline(
-            [
-                ("scaler", StandardScaler()),
-                ("classifier", SVC(kernel="rbf", probability=True, class_weight="balanced", random_state=42)),
-            ]
-        ),
-    }
+    models = {"logistic_regression": _logistic_model()}
+    if not logistic_only:
+        models.update(
+            {
+                "random_forest": RandomForestClassifier(
+                    n_estimators=300,
+                    max_depth=random_forest_max_depth,
+                    random_state=42,
+                    class_weight="balanced",
+                    min_samples_leaf=2,
+                ),
+                "svm": Pipeline(
+                    [
+                        ("scaler", StandardScaler()),
+                        ("classifier", SVC(kernel="rbf", probability=True, class_weight="balanced", random_state=42)),
+                    ]
+                ),
+            }
+        )
 
-    metrics = {
-        "blue_release_threshold": blue_release_threshold,
-        "composite_score_threshold": composite_threshold,
-    }
+    if workflow_type == "legacy_manual_roi":
+        metrics = {
+            "blue_release_threshold": blue_release_threshold,
+            "composite_score_threshold": composite_threshold,
+            "mask_based_release_threshold": mask_release_threshold,
+        }
+        model_prediction_modes = ["logistic_regression"] if logistic_only else ["logistic_regression", "random_forest", "svm"]
+        available_prediction_modes = [
+            "blue_release_threshold",
+            "composite_score_threshold",
+            "mask_based_release_threshold",
+            *model_prediction_modes,
+        ]
+    else:
+        metrics = {
+            "liquid_only_composite_score_threshold": liquid_only_threshold,
+            "hydrogel_referenced_release_score_threshold": hydrogel_referenced_threshold,
+            "combined_liquid_release_score_threshold": combined_liquid_release_threshold,
+        }
+        model_prediction_modes = ["logistic_regression"] if logistic_only else ["logistic_regression", "random_forest", "svm"]
+        available_prediction_modes = [
+            "liquid_only_composite_score_threshold",
+            "hydrogel_referenced_release_score_threshold",
+            "combined_liquid_release_score_threshold",
+            *model_prediction_modes,
+        ]
     validation_notes = []
     cv_probas: dict[str, np.ndarray] = {}
     for name, model in models.items():
@@ -747,9 +989,20 @@ def train_feature_models(
             "event": "feature_based_ml_models_fit",
             "details": {
                 "models": {
-                    "logistic_regression": "StandardScaler + LogisticRegression(max_iter=2000, class_weight='balanced')",
-                    "random_forest": "RandomForestClassifier(n_estimators=300, class_weight='balanced', min_samples_leaf=2)",
-                    "svm": "StandardScaler + SVC(kernel='rbf', probability=True, class_weight='balanced')",
+                    **{
+                        "logistic_regression": "StandardScaler + LogisticRegression(max_iter=2000, class_weight='balanced')"
+                    },
+                    **(
+                        {
+                            "random_forest": (
+                                "RandomForestClassifier(n_estimators=300, "
+                                f"max_depth={random_forest_max_depth}, class_weight='balanced', min_samples_leaf=2)"
+                            ),
+                            "svm": "StandardScaler + SVC(kernel='rbf', probability=True, class_weight='balanced')",
+                        }
+                        if not logistic_only
+                        else {}
+                    ),
                 },
                 "validation_method": f"GroupKFold by {group_col}",
             },
@@ -758,22 +1011,29 @@ def train_feature_models(
 
     learned_composite_spec = _learned_composite_spec_from_logistic(
         models["logistic_regression"],
-        feature_columns,
+        selected_feature_columns,
         composite_spec,
     )
     df, learned_composite_spec = apply_composite_score(df, learned_composite_spec)
 
-    best_model_name = max(
-        models,
-        key=lambda name: -1 if np.isnan(metrics[name].get("roc_auc", np.nan)) else metrics[name]["roc_auc"],
-    )
+    if force_logistic_regression or logistic_only:
+        best_model_name = "logistic_regression"
+    else:
+        best_model_name = max(
+            models,
+            key=lambda name: -1 if np.isnan(metrics[name].get("roc_auc", np.nan)) else metrics[name]["roc_auc"],
+        )
     best_proba = cv_probas[best_model_name]
     plot_paths = _save_training_plots(y, best_proba, run_dir)
-    feature_importance_paths = _save_feature_importance(models["random_forest"], feature_columns, run_dir)
+    feature_importance_paths = (
+        _save_feature_importance(models["random_forest"], selected_feature_columns, run_dir)
+        if "random_forest" in models
+        else {}
+    )
     plot_paths.update({key: value for key, value in feature_importance_paths.items() if key.endswith("_png")})
     logistic_explanation_paths, logistic_coefficients_table = _save_logistic_explanation(
         models["logistic_regression"],
-        feature_columns,
+        selected_feature_columns,
         run_dir,
     )
     composite_weights_path, composite_weights_table = _save_composite_weight_table(
@@ -784,29 +1044,37 @@ def train_feature_models(
     composite_scores_path, composite_scores_table = _save_composite_score_table(df, run_dir)
 
     selected_features_path = run_dir / "selected_features.json"
-    selected_features_path.write_text(json.dumps(feature_columns, indent=2), encoding="utf-8")
+    selected_features_path.write_text(json.dumps(selected_feature_columns, indent=2), encoding="utf-8")
 
     scaler = StandardScaler().fit(x)
     scaler_path = run_dir / "scaler.joblib"
-    joblib.dump({"scaler": scaler, "feature_columns": feature_columns, "medians": medians.to_dict()}, scaler_path)
+    joblib.dump({"scaler": scaler, "feature_columns": selected_feature_columns, "medians": medians.to_dict()}, scaler_path)
+
+    default_threshold = combined_liquid_release_threshold if workflow_type == "mask_based" else blue_release_threshold
 
     bundle = {
         "version": 1,
         "model_type": "feature-based ML",
         "best_model_name": best_model_name,
-        "available_prediction_modes": [
-            "blue_release_threshold",
-            "composite_score_threshold",
-            "logistic_regression",
-            "random_forest",
-            "svm",
-        ],
+        "workflow_type": workflow_type,
+        "feature_set_name": resolved_feature_set_name,
+        "available_prediction_modes": available_prediction_modes,
         "models": models,
-        "feature_columns": feature_columns,
+        "feature_columns": selected_feature_columns,
+        "requested_feature_columns": requested_feature_columns,
+        "unavailable_feature_columns": missing_feature_columns,
+        "feature_selection_method": (
+            "top_abs_standardized_logistic_coefficients"
+            if selected_by_logistic_coefficients
+            else "explicit_or_all_available_features"
+        ),
+        "feature_selection_candidate_columns": feature_selection_candidate_columns,
+        "logistic_top_feature_count": logistic_top_feature_count,
+        "feature_selection_paths": feature_selection_paths,
         "feature_medians": medians.to_dict(),
         "threshold_model": {
-            "score_column": blue_release_threshold["score_column"],
-            "threshold": blue_release_threshold["threshold"],
+            "score_column": default_threshold["score_column"],
+            "threshold": default_threshold["threshold"],
             "positive_direction": "score >= threshold",
         },
         "blue_release_threshold": {
@@ -819,6 +1087,26 @@ def train_feature_models(
         "composite_score_threshold": {
             "score_column": "composite_score",
             "threshold": composite_threshold["threshold"],
+            "positive_direction": "score >= threshold",
+        },
+        "mask_based_release_threshold": {
+            "score_column": "mask_based_release_score",
+            "threshold": mask_release_threshold["threshold"],
+            "positive_direction": "score >= threshold",
+        },
+        "liquid_only_composite_score_threshold": {
+            "score_column": "liquid_only_composite_score",
+            "threshold": liquid_only_threshold["threshold"],
+            "positive_direction": "score >= threshold",
+        },
+        "hydrogel_referenced_release_score_threshold": {
+            "score_column": "hydrogel_referenced_release_score",
+            "threshold": hydrogel_referenced_threshold["threshold"],
+            "positive_direction": "score >= threshold",
+        },
+        "combined_liquid_release_score_threshold": {
+            "score_column": "combined_liquid_release_score",
+            "threshold": combined_liquid_release_threshold["threshold"],
             "positive_direction": "score >= threshold",
         },
         "lower_probability_threshold": lower_probability_threshold,
@@ -834,6 +1122,7 @@ def train_feature_models(
         scaler_path,
         composite_scores_path,
         composite_weights_path,
+        *[Path(path) for path in feature_selection_paths.values()],
         *[Path(path) for path in plot_paths.values()],
         *[Path(path) for path in feature_importance_paths.values()],
         *[Path(path) for path in logistic_explanation_paths.values()],
@@ -847,6 +1136,7 @@ def train_feature_models(
             "event": "model_explanation_artifacts_saved",
             "details": {
                 "logistic_coefficients": logistic_explanation_paths,
+                "logistic_feature_selection": feature_selection_paths,
                 "random_forest_feature_importance": feature_importance_paths,
                 "composite_feature_weights": str(composite_weights_path),
                 "per_sample_composite_scores": str(composite_scores_path),
@@ -881,7 +1171,18 @@ def train_feature_models(
         "n_samples": int(len(df)),
         "n_groups": int(df[group_col].nunique()),
         "group_col": group_col,
-        "feature_columns": feature_columns,
+        "feature_set_name": resolved_feature_set_name,
+        "feature_columns": selected_feature_columns,
+        "requested_feature_columns": requested_feature_columns,
+        "unavailable_feature_columns": missing_feature_columns,
+        "feature_selection_method": (
+            "top_abs_standardized_logistic_coefficients"
+            if selected_by_logistic_coefficients
+            else "explicit_or_all_available_features"
+        ),
+        "feature_selection_candidate_columns": feature_selection_candidate_columns,
+        "logistic_top_feature_count": logistic_top_feature_count,
+        "feature_selection_paths": feature_selection_paths,
         "composite_score": composite_spec,
         "composite_score_learned": learned_composite_spec,
         "plot_paths": plot_paths,
@@ -910,10 +1211,23 @@ def train_feature_models(
         [
             "<h2>Model Explanation</h2>",
             "<p>Logistic regression uses one coefficient per scaled feature. Positive coefficients push the sample toward Target/Positive; negative coefficients push it toward No target/Negative.</p>",
-            "<p>Random forest uses tree splits, so it does not have simple linear weights. Its feature importance table shows which image-derived features were most useful overall.</p>",
-            "<p>SVM uses an RBF kernel here, so it is useful for comparison but is not directly weight-interpretable.</p>",
         ]
     )
+    if not logistic_only:
+        html_parts.extend(
+            [
+                "<p>Random forest uses tree splits, so it does not have simple linear weights. Its feature importance table shows which image-derived features were most useful overall.</p>",
+                "<p>SVM uses an RBF kernel here, so it is useful for comparison but is not directly weight-interpretable.</p>",
+            ]
+        )
+    if feature_selection_paths:
+        html_parts.extend(
+            [
+                "<h3>Logistic Coefficient Feature Selection</h3>",
+                "<p>Candidate features were ranked by absolute standardized logistic-regression coefficient; the selected top features were used to fit the final active logistic model.</p>",
+                f"<p>CSV: {html.escape(feature_selection_paths.get('logistic_feature_selection_coefficients_csv', ''))}</p>",
+            ]
+        )
     if not logistic_coefficients_table.empty:
         html_parts.extend(
             [

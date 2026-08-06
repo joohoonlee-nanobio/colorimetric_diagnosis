@@ -35,3 +35,6 @@ outputs/reports/*
 !outputs/reports/.gitkeep
 outputs/metadata/*
 !outputs/metadata/.gitkeep
+
+outputs/color_spaces/*
+!outputs/color_spaces/.gitkeep

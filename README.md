@@ -1,22 +1,24 @@
 # ML-Assisted Cas12a Colorimetric Strip Analysis
 
-Repository: `Malraria_Diagnosis_ML`
+Repository: `colorimetric_diagnosis`
 
-This Streamlit app analyzes colorimetric microtube-strip images from a Cas12a hydrogel/dye-release assay. It is a reproducible image-processing and feature-based ML workflow, not a CNN or deep-learning workflow.
+This Streamlit app analyzes colorimetric microtube-strip images from a Cas12a hydrogel/dye-release assay. The main workflow is now mask-based tube/hydrogel/liquid segmentation followed by interpretable feature extraction and feature-based ML. It is not a CNN diagnostic classifier.
 
 ## What This App Does
 
 - Uploads strip images containing 8 microtubes.
 - Preserves raw images and saves corrected images separately.
 - Supports optional manual color/brightness correction from a reference or background ROI.
-- Detects and crops tubes.
-- Lets the user annotate Liquid ROI, Pellet ROI, and optional Background ROI.
-- Saves tube annotations and ROI metadata.
-- Extracts interpretable image features from user-defined ROIs.
-- Calculates Target On/Off image scores using NTC and optional Strong Positive Control normalization.
+- Detects/crops tubes, including an optional ML-assisted rectangular crop box model trained from reviewed crop boxes.
+- Supports mask-based tube-body, hydrogel, and valid-liquid segmentation.
+- Lets the user review, accept, exclude, or manually correct predicted masks.
+- Saves corrected masks as reusable annotation labels for the segmentation model.
+- Extracts interpretable mask-based liquid-only and hydrogel-referenced color features.
+- Calculates Target On/Off image scores using same-strip NTC and optional Strong Positive Control normalization.
 - Plots score by concentration for calibration review.
 - Trains feature-based ML models for Positive/Negative Target On/Off classification when enough data are available.
-- Predicts Clinical Sample tubes as Positive, Negative, or Borderline.
+- Predicts Clinical Sample tubes as Positive, Negative, or Borderline using the active mask-based model by default.
+- Keeps the older rectangular Liquid/Pellet ROI workflow as a legacy baseline for comparison.
 
 ## Installation
 
@@ -100,6 +102,9 @@ project_data/
     raw_images/
     corrected_images/
     cropped_tubes/
+    analysis_crops/
+    masks/
+    mask_overlays/
     roi_qc/
   models/
   outputs/
@@ -118,23 +123,26 @@ Do not manually edit `app.db`. Use the app UI.
 ## Typical Workflow
 
 1. Create or open a project.
-2. Upload/Register a strip image.
-3. Apply optional color/brightness correction.
-4. Review tube crop boxes.
-5. Draw Liquid ROI and Pellet ROI.
+2. Upload image-set or strip images.
+3. Use Crop to apply optional color correction and save fixed-size tube crops. If needed, train/apply the ML-assisted crop box model and choose the rectangle size manually.
+4. Use Masking for ML-based tube, hydrogel, and liquid detection.
+5. Use Review to accept, correct, or exclude masks.
 6. Annotate tubes.
-7. Extract features.
-8. Review Target On/Off scoring and score by concentration.
-9. Train a Target On/Off feature-based ML model after enough strips are collected.
-10. Predict Clinical Sample strips.
-11. Export the project bundle.
+7. Use Score to compute mask-based features and plots.
+8. Use Models to train a Target On/Off feature-based ML model after enough strips are collected.
+9. Use Predict for Clinical Sample strips with the active mask-based model.
+10. Export the project bundle from Settings.
+
+## Legacy ROI
+
+The old rectangular Liquid ROI and Pellet ROI workflow is still available under Settings -> Legacy. It is kept for backward compatibility and method comparison, but the default scientific pipeline is the mask-based workflow.
 
 ## Moving To Another Computer
 
 On the old computer:
 
 1. Open the app.
-2. Go to Settings / Project.
+2. Go to Settings.
 3. Click Export Project Bundle.
 4. Save the zip file.
 
@@ -142,7 +150,7 @@ On the new computer:
 
 1. Install Python and dependencies.
 2. Launch the app.
-3. Go to Settings / Project.
+3. Go to Settings.
 4. Import Project Bundle.
 5. Select the zip file and import it into a project folder.
 6. Open the imported project and continue feature extraction, scoring, training, or prediction.
@@ -158,7 +166,7 @@ SQLite is the main project storage. CSV files are optional exports for review or
 - `image_scores.csv`
 - `prediction_results.csv`
 
-Use Settings / Project -> Export CSV Tables.
+Use Settings -> Export CSV Tables.
 
 ## Troubleshooting
 
@@ -183,18 +191,18 @@ OpenCV install issue:
 
 File path issue after moving computers:
 
-- Import the project zip through Settings / Project.
+- Import the project zip through Settings.
 - Do not move only `app.db`; move the full project bundle.
 
 Model file missing:
 
-- Go to Settings / Project -> Model and verify model file paths.
+- Go to Settings -> Models and verify model file paths.
 - Re-export/import the full bundle if needed.
 
 Database file missing:
 
 - Confirm that `project_data/app.db` exists.
-- Use Settings / Project -> Open Existing Project Database.
+- Use Settings -> Open Existing Project Database.
 
 Browser does not open automatically:
 
@@ -204,6 +212,8 @@ Browser does not open automatically:
 
 - Raw images are preserved.
 - Corrected images are saved separately.
-- Clinical prediction should use the same preprocessing, ROI logic, scoring, and model feature columns as training.
+- Clinical prediction should use the same preprocessing, mask logic, scoring, and model feature columns as training.
+- Hydrogel geometry such as size, position, compactness, and shape is treated as QC/context, not as a diagnostic classifier input.
+- The hydrogel mask is used to exclude hydrogel pixels from liquid scoring and can serve as an internal color reference.
 - Concentration response is secondary for image analysis; the main image-based task is Target On/Off classification.
 - LOD estimation can be performed separately using DPV data.

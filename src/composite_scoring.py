@@ -11,6 +11,20 @@ COMPOSITE_FEATURES = [
     "blue_area_fraction",
     "ntc_normalized_score",
     "liquid_B_ratio",
+    "mask_based_release_score",
+    "area_balanced_release_score",
+    "valid_liquid_blue_density",
+    "liquid_blue_area_fraction",
+    "liquid_blue_p75",
+    "liquid_blue_p90",
+    "release_retention_ratio",
+    "log_release_retention_ratio",
+    "liquid_blue_fraction",
+    "area_matched_liquid_hydrogel_blue_ratio",
+    "area_matched_liquid_minus_hydrogel_B_ratio",
+    "liquid_only_composite_score",
+    "hydrogel_referenced_release_score",
+    "combined_liquid_release_score",
 ]
 
 COMPOSITE_DERIVED_COLUMNS = {
