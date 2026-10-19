@@ -1,3 +1,8 @@
+"""Correct image color using a selected or detected neutral reference.
+
+Per-channel gains map the reference mean toward a target gray value. Gains are
+clipped, and correction metadata records the ROI and measured channel values."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -15,6 +20,7 @@ DEFAULT_TARGET_GRAY = (128, 128, 128)
 
 @dataclass
 class CorrectionResult:
+    """Bundle the corrected image, reference geometry, gains, and QC metadata."""
     image_path: str
     reference_used: bool
     reference_roi: dict | None
@@ -28,6 +34,7 @@ def _candidate_score(
     target_gray: Iterable[int],
     prefer_lower_right: bool,
 ) -> float:
+    """Rank a possible neutral-reference rectangle by brightness and channel neutrality."""
     h, w = image_rgb.shape[:2]
     x, y, bw, bh = bbox
     area = bw * bh
@@ -106,6 +113,7 @@ def apply_gray_reference_correction(
     roi: dict,
     target_gray: Iterable[int] = DEFAULT_TARGET_GRAY,
 ) -> np.ndarray:
+    """Scale RGB channels toward target gray means and clip corrected intensities."""
     x, y, w, h = [int(roi[k]) for k in ("x", "y", "w", "h")]
     reference = image_rgb[y : y + h, x : x + w].astype(np.float32)
     mean_rgb = reference.reshape(-1, 3).mean(axis=0)

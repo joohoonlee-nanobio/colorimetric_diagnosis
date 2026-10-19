@@ -1,37 +1,13 @@
 .venv/
 __pycache__/
-*.py[cod]
-*.log
-*.zip
-project_bundle_*.zip
-260521 current samples.txt
-
+*.pyc
 project_data/
+outputs/
+*.log
+dist/
 
-data/raw_images/*
-!data/raw_images/.gitkeep
-data/corrected_images/*
-!data/corrected_images/.gitkeep
-data/cropped_tubes/*
-!data/cropped_tubes/.gitkeep
-data/dpv_raw/*
-!data/dpv_raw/.gitkeep
-data/metadata/*
-!data/metadata/.gitkeep
+# Manuscript edits and private evidence are not software-release artifacts.
+author_review/
 
-outputs/crop_overlays/*
-!outputs/crop_overlays/.gitkeep
-outputs/roi_qc/*
-!outputs/roi_qc/.gitkeep
-outputs/image_features/*
-!outputs/image_features/.gitkeep
-outputs/image_scores/*
-!outputs/image_scores/.gitkeep
-outputs/plots/*
-!outputs/plots/.gitkeep
-outputs/models/*
-!outputs/models/.gitkeep
-outputs/reports/*
-!outputs/reports/.gitkeep
-outputs/metadata/*
-!outputs/metadata/.gitkeep
+.env
+.env.*

@@ -1,0 +1,31 @@
+{
+  "annotated_tube_count": 195,
+  "classes": {
+    "0": "background_outside_tube",
+    "1": "tube_body_or_valid_liquid",
+    "2": "hydrogel_pellet"
+  },
+  "feature_list": [
+    "HSV_H",
+    "HSV_S",
+    "LAB_A",
+    "LAB_B",
+    "B_ratio",
+    "blue_excess_ratio",
+    "relative_blue_excess_z",
+    "relative_B_ratio_z",
+    "x_norm",
+    "y_norm",
+    "relative_gradient_z"
+  ],
+  "image_size": {
+    "height": 512,
+    "width": 256
+  },
+  "metadata_path": "models/segmentation/pixel_rf_segmentation_20260529_130423_metadata.json",
+  "model_id": "pixel_rf_segmentation_20260529_130423",
+  "model_path": "models/segmentation/pixel_rf_segmentation_20260529_130423.joblib",
+  "model_type": "pixel_random_forest",
+  "training_date": "2026-05-29T13:04:27",
+  "used_tube_count": 195
+}

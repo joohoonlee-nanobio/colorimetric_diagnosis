@@ -1,0 +1,32 @@
+{
+  "expected_tubes": 8,
+  "feature_columns": [
+    "tube_position",
+    "tube_position_norm",
+    "image_aspect"
+  ],
+  "max_depth": 30,
+  "median_height_frac": 0.8383233532934131,
+  "median_height_px": 127.0,
+  "median_width_frac": 0.06956521739130435,
+  "median_width_px": 80.0,
+  "model_id": "crop_rf_20260528_145241",
+  "model_path": "models/cropping/crop_rf_20260528_145241.joblib",
+  "model_type": "RandomForestRegressor crop box model",
+  "n_estimators": 600,
+  "target_columns": [
+    "cx_frac",
+    "cy_frac",
+    "w_frac",
+    "h_frac"
+  ],
+  "training_date": "2026-05-28T14:52:41",
+  "training_rows": 160,
+  "training_strips": 20,
+  "uses_image_template": true,
+  "visual_template_size": [
+    64,
+    128
+  ],
+  "visual_training_crops": 160
+}

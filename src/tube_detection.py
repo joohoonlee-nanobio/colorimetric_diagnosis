@@ -1,3 +1,8 @@
+"""Locate candidate tube rectangles using image contours.
+
+Overlapping boxes are removed by intersection-over-union. A regular horizontal
+layout supplies fallback boxes when detection cannot recover the expected count."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
@@ -12,6 +17,7 @@ from src.image_io import read_bgr, write_bgr
 
 @dataclass
 class TubeBox:
+    """Store a tube rectangle and its position in strip coordinates."""
     tube_position: int
     x: int
     y: int
@@ -26,6 +32,7 @@ class TubeBox:
 
 
 def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    """Measure rectangle overlap as intersection area divided by union area."""
     ax1, ay1, aw, ah = a
     bx1, by1, bw, bh = b
     ax2, ay2 = ax1 + aw, ay1 + ah
@@ -39,6 +46,7 @@ def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
 
 
 def _deduplicate_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """Remove candidate rectangles whose overlap exceeds the IoU limit."""
     boxes = sorted(boxes, key=lambda b: b[2] * b[3], reverse=True)
     kept: list[tuple[int, int, int, int]] = []
     for box in boxes:
@@ -48,6 +56,7 @@ def _deduplicate_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int
 
 
 def _fallback_boxes(width: int, height: int, expected_count: int) -> list[TubeBox]:
+    """Divide the image into evenly spaced tube rectangles when detection fails."""
     x0 = int(width * 0.045)
     x1 = int(width * 0.955)
     y = int(height * 0.07)
@@ -115,6 +124,7 @@ def draw_tube_overlay(
     output_path: str | Path,
     title: str | None = None,
 ) -> str:
+    """Draw tube rectangles and position labels onto a copy of the RGB image."""
     image = read_bgr(image_path)
     for item in boxes:
         box = item if isinstance(item, dict) else item.to_dict()
@@ -144,6 +154,7 @@ def draw_tube_overlay(
 
 
 def boxes_to_dataframe(boxes: list[TubeBox] | list[dict]) -> pd.DataFrame:
+    """Serialize detected tube geometry as one metadata row per rectangle."""
     records = [box.to_dict() if isinstance(box, TubeBox) else dict(box) for box in boxes]
     if not records:
         return pd.DataFrame(

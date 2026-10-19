@@ -1,3 +1,8 @@
+"""Save calibration and binary-score plots from tabular results.
+
+Plot functions select available score columns, exclude unusable rows, and
+write figures to caller-supplied paths. They do not train or change models."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,12 +17,14 @@ from sklearn.metrics import auc, roc_curve
 
 
 def _prepare_path(path: str | Path) -> Path:
+    """Create a figure's parent directory and return its output path."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def _score_column(df: pd.DataFrame, score_col: str | None = None) -> str:
+    """Select an available score column using the plotting preference order."""
     if score_col and score_col in df.columns:
         return score_col
     for candidate in ["normalized_score", "ntc_normalized_score", "blue_release_score", "raw_score"]:
@@ -27,10 +34,12 @@ def _score_column(df: pd.DataFrame, score_col: str | None = None) -> str:
 
 
 def _jitter(n: int) -> np.ndarray:
+    """Generate small horizontal offsets so overlapping sample points remain visible."""
     return np.linspace(-0.08, 0.08, n) if n > 1 else np.array([0.0])
 
 
 def _ordered_concentration_groups(scores_df: pd.DataFrame, score_col: str) -> list[tuple[str, pd.DataFrame]]:
+    """Sort calibration groups in the intended concentration order."""
     df = scores_df.copy()
     if "qc_status" in df.columns:
         df = df[df["qc_status"].fillna("").astype(str).str.lower() != "exclude"]
@@ -61,6 +70,7 @@ def plot_score_by_concentration(
     output_path: str | Path,
     score_col: str | None = None,
 ) -> str | None:
+    """Plot per-tube scores grouped by their concentration labels."""
     if scores_df.empty:
         return None
     score_col = _score_column(scores_df, score_col)
@@ -93,6 +103,7 @@ def plot_score_vs_log_concentration(
     output_path: str | Path,
     score_col: str | None = None,
 ) -> str | None:
+    """Plot scores against log-scaled positive calibration concentrations."""
     if scores_df.empty:
         return None
     score_col = _score_column(scores_df, score_col)
@@ -139,6 +150,7 @@ def plot_score_vs_log_concentration(
 
 
 def _target_onoff_dataframe(scores_df: pd.DataFrame, score_col: str) -> pd.DataFrame:
+    """Keep finite-score rows with usable binary labels for classification plots."""
     df = scores_df.copy()
     if "qc_status" in df.columns:
         df = df[df["qc_status"].fillna("").astype(str).str.lower() != "exclude"]
@@ -155,6 +167,7 @@ def plot_target_onoff_score(
     output_path: str | Path,
     score_col: str | None = None,
 ) -> str | None:
+    """Display score differences between target-off and target-on tubes."""
     if scores_df.empty:
         return None
     score_col = _score_column(scores_df, score_col)
@@ -190,6 +203,7 @@ def plot_target_onoff_score_distribution(
     output_path: str | Path,
     score_col: str | None = None,
 ) -> str | None:
+    """Plot score distributions for the two target classes."""
     if scores_df.empty:
         return None
     score_col = _score_column(scores_df, score_col)
@@ -223,6 +237,7 @@ def plot_target_onoff_roc(
     score_col: str | None = None,
     min_per_class: int = 3,
 ) -> str | None:
+    """Compute and plot the ROC curve when both target classes are represented."""
     if scores_df.empty:
         return None
     score_col = _score_column(scores_df, score_col)

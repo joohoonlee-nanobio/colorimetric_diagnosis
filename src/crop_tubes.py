@@ -1,3 +1,7 @@
+"""Clip reviewed tube rectangles to image bounds and save individual crops.
+
+Cropping preserves RGB order and returns metadata linking each tube to its file."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -15,6 +19,7 @@ def crop_single_tube(
     margin_px: int = 8,
     target_size: tuple[int, int] = (256, 512),
 ) -> str:
+    """Clip and resize a tube rectangle, save its image, and return the output path."""
     image = read_bgr(image_path)
     height, width = image.shape[:2]
     x, y, w, h = [int(box[key]) for key in ("x", "y", "w", "h")]
@@ -42,15 +47,19 @@ def crop_all_tubes(
     date_token: str,
     set_id: str,
     strip_id: str,
+    group_id: str = "",
+    strip_uid: str = "",
     margin_px: int = 8,
     target_size: tuple[int, int] = (256, 512),
 ) -> pd.DataFrame:
+    """Save each reviewed tube crop and return rows linking positions to image paths."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     records = []
+    prefix = str(strip_uid or "").strip() or "_".join(part for part in [date_token, group_id, set_id, strip_id] if str(part).strip())
     for _, row in boxes_df.sort_values("tube_position").iterrows():
         position = int(row["tube_position"])
-        filename = f"{date_token}_{set_id}_{strip_id}_pos{position:02d}_crop.jpg"
+        filename = f"{prefix}_pos{position:02d}_crop.jpg"
         crop_path = output_dir / filename
         crop_single_tube(image_path, row.to_dict(), crop_path, margin_px=margin_px, target_size=target_size)
         record = row.to_dict()

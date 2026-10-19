@@ -1,0 +1,281 @@
+{
+  "compression": "lossless joblib zlib level 3",
+  "contains_original_assay_data": false,
+  "files": {
+    "models/cropping/active_crop_model.json": {
+      "bytes": 756,
+      "sha256": "5e8c47ea4c43bafbc9625780148f8dc9c01238b3dfed4d95066ed7b27a23a082"
+    },
+    "models/cropping/crop_rf_20260528_145241.joblib": {
+      "bytes": 3503346,
+      "sha256": "917c2f082289439391ff9a79a955cec0de54c84159a85bdae926063b4d8c130b"
+    },
+    "models/cropping/crop_rf_20260528_145241.json": {
+      "bytes": 756,
+      "sha256": "5e8c47ea4c43bafbc9625780148f8dc9c01238b3dfed4d95066ed7b27a23a082"
+    },
+    "models/inference_config.json": {
+      "bytes": 14883,
+      "sha256": "3c95442c3d8bc6ffe74593ce4f28d9e34621e2041b79b2fb284400b5de330541"
+    },
+    "models/model.joblib": {
+      "bytes": 4694,
+      "sha256": "0b1a3d00e14a6df085d2ebf65959e3b8e88ca1045749ef5f4ec47bcaa63fc4cf"
+    },
+    "models/segmentation/active_segmentation_model.json": {
+      "bytes": 781,
+      "sha256": "3c788c8c24d52ed347203f93794ca7db1dcc48d6e4bd9200485b63b057ed2f6f"
+    },
+    "models/segmentation/pixel_rf_segmentation_20260529_130423.joblib": {
+      "bytes": 1278827453,
+      "sha256": "a0d722459d2eb986db42e5bf8ec6c902a5e3c694e2f1621c2e51ecfa75a60bfa"
+    },
+    "models/segmentation/pixel_rf_segmentation_20260529_130423_metadata.json": {
+      "bytes": 781,
+      "sha256": "3c788c8c24d52ed347203f93794ca7db1dcc48d6e4bd9200485b63b057ed2f6f"
+    },
+    "models/selected_features.json": {
+      "bytes": 1459,
+      "sha256": "e51fff1d81e659a188f489a8de29a2fc1f7aca0ac204be78169b6c41c315dbab"
+    },
+    "synthetic_reference.npz": {
+      "bytes": 38950,
+      "sha256": "27b1ed24ab781e4d7e25413a3aa2afb98b39d3a7852ef0bfc4e3ace4b5294651"
+    }
+  },
+  "format_version": 1,
+  "model_only_release": true,
+  "models": {
+    "cropping": {
+      "feature_names": [
+        "tube_position",
+        "tube_position_norm",
+        "image_aspect"
+      ],
+      "metadata": {
+        "expected_tubes": 8,
+        "feature_columns": [
+          "tube_position",
+          "tube_position_norm",
+          "image_aspect"
+        ],
+        "max_depth": 30,
+        "median_height_frac": 0.8383233532934131,
+        "median_height_px": 127.0,
+        "median_width_frac": 0.06956521739130435,
+        "median_width_px": 80.0,
+        "model_id": "crop_rf_20260528_145241",
+        "model_path": "models/cropping/crop_rf_20260528_145241.joblib",
+        "model_type": "RandomForestRegressor crop box model",
+        "n_estimators": 600,
+        "target_columns": [
+          "cx_frac",
+          "cy_frac",
+          "w_frac",
+          "h_frac"
+        ],
+        "training_date": "2026-05-28T14:52:41",
+        "training_rows": 160,
+        "training_strips": 20,
+        "uses_image_template": true,
+        "visual_template_size": [
+          64,
+          128
+        ],
+        "visual_training_crops": 160
+      },
+      "path": "models/cropping/crop_rf_20260528_145241.joblib",
+      "removed_non_inference_fields": [],
+      "source_bytes": 11863106,
+      "source_sha256": "6c5547137c1dcac6ca0300ba1b68a718f5385f2d24bf8bc9bc0979a212a257dd"
+    },
+    "diagnostic": {
+      "feature_names": [
+        "area_matched_liquid_B_ratio",
+        "area_matched_liquid_B_ratio_mask_norm",
+        "area_matched_liquid_blue_density",
+        "area_matched_liquid_blue_density_mask_norm",
+        "area_matched_liquid_hydrogel_blue_ratio",
+        "area_matched_liquid_hydrogel_blue_ratio_mask_norm",
+        "area_matched_liquid_minus_hydrogel_B_ratio",
+        "area_matched_liquid_minus_hydrogel_B_ratio_mask_norm",
+        "combined_liquid_release_score",
+        "deltaE_area_matched_liquid_vs_hydrogel",
+        "deltaE_area_matched_liquid_vs_hydrogel_mask_norm",
+        "hydrogel_B_ratio",
+        "hydrogel_B_ratio_mask_norm",
+        "hydrogel_blue_density",
+        "hydrogel_blue_density_mask_norm",
+        "hydrogel_referenced_release_score",
+        "liquid_B_ratio",
+        "liquid_B_ratio_mask_norm",
+        "liquid_LAB_A_mean",
+        "liquid_LAB_B_mean",
+        "liquid_LAB_L_mean",
+        "liquid_blue_area_fraction",
+        "liquid_blue_area_fraction_mask_norm",
+        "liquid_blue_fraction",
+        "liquid_blue_fraction_mask_norm",
+        "liquid_blue_p50",
+        "liquid_blue_p50_mask_norm",
+        "liquid_blue_p75",
+        "liquid_blue_p75_mask_norm",
+        "liquid_blue_p90",
+        "liquid_blue_p90_mask_norm",
+        "liquid_deltaE_vs_NTC",
+        "liquid_deltaE_vs_NTC_mask_norm",
+        "liquid_only_composite_score",
+        "log_release_retention_ratio",
+        "log_release_retention_ratio_mask_norm",
+        "mask_valid_blue_area_fraction",
+        "release_retention_ratio",
+        "release_retention_ratio_mask_norm",
+        "valid_liquid_blue_density",
+        "valid_liquid_blue_density_mask_norm"
+      ],
+      "metadata": {
+        "class_labels": [
+          0,
+          1
+        ],
+        "feature_columns": [
+          "area_matched_liquid_B_ratio",
+          "area_matched_liquid_B_ratio_mask_norm",
+          "area_matched_liquid_blue_density",
+          "area_matched_liquid_blue_density_mask_norm",
+          "area_matched_liquid_hydrogel_blue_ratio",
+          "area_matched_liquid_hydrogel_blue_ratio_mask_norm",
+          "area_matched_liquid_minus_hydrogel_B_ratio",
+          "area_matched_liquid_minus_hydrogel_B_ratio_mask_norm",
+          "combined_liquid_release_score",
+          "deltaE_area_matched_liquid_vs_hydrogel",
+          "deltaE_area_matched_liquid_vs_hydrogel_mask_norm",
+          "hydrogel_B_ratio",
+          "hydrogel_B_ratio_mask_norm",
+          "hydrogel_blue_density",
+          "hydrogel_blue_density_mask_norm",
+          "hydrogel_referenced_release_score",
+          "liquid_B_ratio",
+          "liquid_B_ratio_mask_norm",
+          "liquid_LAB_A_mean",
+          "liquid_LAB_B_mean",
+          "liquid_LAB_L_mean",
+          "liquid_blue_area_fraction",
+          "liquid_blue_area_fraction_mask_norm",
+          "liquid_blue_fraction",
+          "liquid_blue_fraction_mask_norm",
+          "liquid_blue_p50",
+          "liquid_blue_p50_mask_norm",
+          "liquid_blue_p75",
+          "liquid_blue_p75_mask_norm",
+          "liquid_blue_p90",
+          "liquid_blue_p90_mask_norm",
+          "liquid_deltaE_vs_NTC",
+          "liquid_deltaE_vs_NTC_mask_norm",
+          "liquid_only_composite_score",
+          "log_release_retention_ratio",
+          "log_release_retention_ratio_mask_norm",
+          "mask_valid_blue_area_fraction",
+          "release_retention_ratio",
+          "release_retention_ratio_mask_norm",
+          "valid_liquid_blue_density",
+          "valid_liquid_blue_density_mask_norm"
+        ],
+        "feature_set_name": "mask_based_all_eligible_numeric_features",
+        "lower_probability_threshold": 0.4,
+        "model_id": "model_20260831_100536",
+        "model_type": "logistic_regression",
+        "upper_probability_threshold": 0.6,
+        "workflow_type": "mask_based"
+      },
+      "path": "models/model.joblib",
+      "removed_non_inference_fields": [
+        "auxiliary_logistic_for_explanation",
+        "feature_selection_candidate_columns",
+        "feature_selection_method",
+        "feature_selection_paths",
+        "logistic_top_feature_count",
+        "requested_feature_columns",
+        "unavailable_feature_columns"
+      ],
+      "source_bytes": 11728,
+      "source_sha256": "d0988c8d4804585b7c890900333d1fabee23617b92cc46ccd51e2c7e6b695f33"
+    },
+    "segmentation": {
+      "feature_names": [
+        "HSV_H",
+        "HSV_S",
+        "LAB_A",
+        "LAB_B",
+        "B_ratio",
+        "blue_excess_ratio",
+        "relative_blue_excess_z",
+        "relative_B_ratio_z",
+        "x_norm",
+        "y_norm",
+        "relative_gradient_z"
+      ],
+      "metadata": {
+        "annotated_tube_count": 195,
+        "classes": {
+          "0": "background_outside_tube",
+          "1": "tube_body_or_valid_liquid",
+          "2": "hydrogel_pellet"
+        },
+        "feature_list": [
+          "HSV_H",
+          "HSV_S",
+          "LAB_A",
+          "LAB_B",
+          "B_ratio",
+          "blue_excess_ratio",
+          "relative_blue_excess_z",
+          "relative_B_ratio_z",
+          "x_norm",
+          "y_norm",
+          "relative_gradient_z"
+        ],
+        "image_size": {
+          "height": 512,
+          "width": 256
+        },
+        "metadata_path": "models/segmentation/pixel_rf_segmentation_20260529_130423_metadata.json",
+        "model_id": "pixel_rf_segmentation_20260529_130423",
+        "model_path": "models/segmentation/pixel_rf_segmentation_20260529_130423.joblib",
+        "model_type": "pixel_random_forest",
+        "training_date": "2026-05-29T13:04:27",
+        "used_tube_count": 195
+      },
+      "path": "models/segmentation/pixel_rf_segmentation_20260529_130423.joblib",
+      "removed_non_inference_fields": [
+        "oob_decision_function_"
+      ],
+      "source_bytes": 4892573673,
+      "source_sha256": "4dd29596e41fab444036fd8b6cb0d5777d4e14a73df426a5638fcad4476127f9"
+    }
+  },
+  "software_versions": {
+    "joblib": "1.5.3",
+    "numpy": "2.4.6",
+    "pandas": "3.0.3",
+    "scikit-learn": "1.8.0",
+    "scipy": "1.17.1"
+  },
+  "synthetic_checks": {
+    "cropping": {
+      "max_absolute_difference": 0.0,
+      "rows": 24,
+      "source_unchanged": true
+    },
+    "diagnostic": {
+      "max_absolute_difference": 0.0,
+      "rows": 64,
+      "source_unchanged": true
+    },
+    "segmentation": {
+      "max_absolute_difference": 0.0,
+      "rows": 256,
+      "source_unchanged": true
+    }
+  }
+}
