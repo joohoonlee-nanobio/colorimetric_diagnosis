@@ -1,0 +1,394 @@
+{
+  "available_prediction_modes": [
+    "liquid_only_composite_score_threshold",
+    "hydrogel_referenced_release_score_threshold",
+    "combined_liquid_release_score_threshold",
+    "logistic_regression"
+  ],
+  "best_model_name": "logistic_regression",
+  "blue_release_threshold": {
+    "positive_direction": "score >= threshold",
+    "score_column": "blue_release_score",
+    "threshold": NaN
+  },
+  "combined_liquid_release_score_threshold": {
+    "positive_direction": "score >= threshold",
+    "score_column": "combined_liquid_release_score",
+    "threshold": 4.4585979627974535
+  },
+  "composite_score": {
+    "features": [
+      {
+        "denominator": 0.030869203486086905,
+        "feature": "liquid_B_ratio",
+        "ntc_mean": 0.3366927097331355,
+        "target_mean": 0.3675619132192224,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 0.09016463448080314,
+        "feature": "mask_based_release_score",
+        "ntc_mean": 0.38930915121821913,
+        "target_mean": 0.47947378569902227,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 0.09557492229482228,
+        "feature": "area_balanced_release_score",
+        "ntc_mean": 0.3944969828172865,
+        "target_mean": 0.4900719051121088,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 28.71903567710401,
+        "feature": "valid_liquid_blue_density",
+        "ntc_mean": 3.8507844058331386,
+        "target_mean": 32.56982008293715,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 0.030175562993055266,
+        "feature": "liquid_blue_area_fraction",
+        "ntc_mean": 0.08008959053281142,
+        "target_mean": 0.11026515352586669,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 38.49017094017094,
+        "feature": "liquid_blue_p75",
+        "ntc_mean": 4.615384615384615,
+        "target_mean": 43.105555555555554,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 43.75025643568773,
+        "feature": "liquid_blue_p90",
+        "ntc_mean": 7.923076923076923,
+        "target_mean": 51.67333335876465,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 0.3340396338145722,
+        "feature": "release_retention_ratio",
+        "ntc_mean": 0.05184941590556759,
+        "target_mean": 0.38588904972013977,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 0.8700191330516546,
+        "feature": "log_release_retention_ratio",
+        "ntc_mean": -1.3005347922609287,
+        "target_mean": -0.43051565920927415,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 0.3551513568507962,
+        "feature": "liquid_blue_fraction",
+        "ntc_mean": 0.2533608576046617,
+        "target_mean": 0.6085122144554579,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 0.4285934850173374,
+        "feature": "area_matched_liquid_hydrogel_blue_ratio",
+        "ntc_mean": 0.04186866939790894,
+        "target_mean": 0.47046215441524636,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 0.030013740906672318,
+        "feature": "area_matched_liquid_minus_hydrogel_B_ratio",
+        "ntc_mean": -0.10699141962651279,
+        "target_mean": -0.07697767871984047,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 23.51914794158486,
+        "feature": "liquid_only_composite_score",
+        "ntc_mean": 0.0,
+        "target_mean": 23.51914794158486,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 1.1037693506179558,
+        "feature": "hydrogel_referenced_release_score",
+        "ntc_mean": 0.0,
+        "target_mean": 1.1037693506179558,
+        "weight": 0.06666666666666667
+      },
+      {
+        "denominator": 12.311458646101407,
+        "feature": "combined_liquid_release_score",
+        "ntc_mean": 0.0,
+        "target_mean": 12.311458646101407,
+        "weight": 0.06666666666666667
+      }
+    ],
+    "normalization": "(feature - mean_NTC) / (mean_Target - mean_NTC)",
+    "score_column": "composite_score",
+    "version": 1
+  },
+  "composite_score_learned": {
+    "features": [
+      {
+        "denominator": 0.030869203486086905,
+        "feature": "liquid_B_ratio",
+        "learned_logistic_effect": 0.3720983678845548,
+        "learned_source_column": "liquid_B_ratio",
+        "ntc_mean": 0.3366927097331355,
+        "target_mean": 0.3675619132192224,
+        "weight": 0.07194546841394094
+      },
+      {
+        "denominator": 0.09016463448080314,
+        "feature": "mask_based_release_score",
+        "learned_logistic_effect": NaN,
+        "learned_source_column": "mask_based_release_score",
+        "ntc_mean": 0.38930915121821913,
+        "target_mean": 0.47947378569902227,
+        "weight": 0.0
+      },
+      {
+        "denominator": 0.09557492229482228,
+        "feature": "area_balanced_release_score",
+        "learned_logistic_effect": NaN,
+        "learned_source_column": "area_balanced_release_score",
+        "ntc_mean": 0.3944969828172865,
+        "target_mean": 0.4900719051121088,
+        "weight": 0.0
+      },
+      {
+        "denominator": 28.71903567710401,
+        "feature": "valid_liquid_blue_density",
+        "learned_logistic_effect": 0.43181304262528025,
+        "learned_source_column": "valid_liquid_blue_density",
+        "ntc_mean": 3.8507844058331386,
+        "target_mean": 32.56982008293715,
+        "weight": 0.08349134073214615
+      },
+      {
+        "denominator": 0.030175562993055266,
+        "feature": "liquid_blue_area_fraction",
+        "learned_logistic_effect": 0.11129097391798207,
+        "learned_source_column": "liquid_blue_area_fraction",
+        "ntc_mean": 0.08008959053281142,
+        "target_mean": 0.11026515352586669,
+        "weight": 0.021518184275554453
+      },
+      {
+        "denominator": 38.49017094017094,
+        "feature": "liquid_blue_p75",
+        "learned_logistic_effect": 0.443396309765342,
+        "learned_source_column": "liquid_blue_p75",
+        "ntc_mean": 4.615384615384615,
+        "target_mean": 43.105555555555554,
+        "weight": 0.08573097318442852
+      },
+      {
+        "denominator": 43.75025643568773,
+        "feature": "liquid_blue_p90",
+        "learned_logistic_effect": 0.6728287482351595,
+        "learned_source_column": "liquid_blue_p90",
+        "ntc_mean": 7.923076923076923,
+        "target_mean": 51.67333335876465,
+        "weight": 0.13009188868348534
+      },
+      {
+        "denominator": 0.3340396338145722,
+        "feature": "release_retention_ratio",
+        "learned_logistic_effect": 0.4395856751728709,
+        "learned_source_column": "release_retention_ratio",
+        "ntc_mean": 0.05184941590556759,
+        "target_mean": 0.38588904972013977,
+        "weight": 0.08499418443615117
+      },
+      {
+        "denominator": 0.8700191330516546,
+        "feature": "log_release_retention_ratio",
+        "learned_logistic_effect": 0.9275473568779651,
+        "learned_source_column": "log_release_retention_ratio",
+        "ntc_mean": -1.3005347922609287,
+        "target_mean": -0.43051565920927415,
+        "weight": 0.17934190210531156
+      },
+      {
+        "denominator": 0.3551513568507962,
+        "feature": "liquid_blue_fraction",
+        "learned_logistic_effect": 0.6049738326527795,
+        "learned_source_column": "liquid_blue_fraction",
+        "ntc_mean": 0.2533608576046617,
+        "target_mean": 0.6085122144554579,
+        "weight": 0.11697209535163884
+      },
+      {
+        "denominator": 0.4285934850173374,
+        "feature": "area_matched_liquid_hydrogel_blue_ratio",
+        "learned_logistic_effect": 0.1902956252197534,
+        "learned_source_column": "area_matched_liquid_hydrogel_blue_ratio",
+        "ntc_mean": 0.04186866939790894,
+        "target_mean": 0.47046215441524636,
+        "weight": 0.03679378646940633
+      },
+      {
+        "denominator": 0.030013740906672318,
+        "feature": "area_matched_liquid_minus_hydrogel_B_ratio",
+        "learned_logistic_effect": 0.1043117027791809,
+        "learned_source_column": "area_matched_liquid_minus_hydrogel_B_ratio",
+        "ntc_mean": -0.10699141962651279,
+        "target_mean": -0.07697767871984047,
+        "weight": 0.02016873753080352
+      },
+      {
+        "denominator": 23.51914794158486,
+        "feature": "liquid_only_composite_score",
+        "learned_logistic_effect": 0.4955205358389563,
+        "learned_source_column": "liquid_only_composite_score",
+        "ntc_mean": 0.0,
+        "target_mean": 23.51914794158486,
+        "weight": 0.09580922717382472
+      },
+      {
+        "denominator": 1.1037693506179558,
+        "feature": "hydrogel_referenced_release_score",
+        "learned_logistic_effect": -0.07034686460806265,
+        "learned_source_column": "hydrogel_referenced_release_score",
+        "ntc_mean": 0.0,
+        "target_mean": 1.1037693506179558,
+        "weight": 0.0
+      },
+      {
+        "denominator": 12.311458646101407,
+        "feature": "combined_liquid_release_score",
+        "learned_logistic_effect": 0.37828786407161785,
+        "learned_source_column": "combined_liquid_release_score",
+        "ntc_mean": 0.0,
+        "target_mean": 12.311458646101407,
+        "weight": 0.07314221164330847
+      }
+    ],
+    "normalization": "(feature - mean_NTC) / (mean_Target - mean_NTC)",
+    "score_column": "composite_score_learned",
+    "version": 1,
+    "weight_source": "logistic_regression"
+  },
+  "composite_score_threshold": {
+    "positive_direction": "score >= threshold",
+    "score_column": "composite_score",
+    "threshold": 0.4925404009497032
+  },
+  "feature_columns": [
+    "area_matched_liquid_B_ratio",
+    "area_matched_liquid_B_ratio_mask_norm",
+    "area_matched_liquid_blue_density",
+    "area_matched_liquid_blue_density_mask_norm",
+    "area_matched_liquid_hydrogel_blue_ratio",
+    "area_matched_liquid_hydrogel_blue_ratio_mask_norm",
+    "area_matched_liquid_minus_hydrogel_B_ratio",
+    "area_matched_liquid_minus_hydrogel_B_ratio_mask_norm",
+    "combined_liquid_release_score",
+    "deltaE_area_matched_liquid_vs_hydrogel",
+    "deltaE_area_matched_liquid_vs_hydrogel_mask_norm",
+    "hydrogel_B_ratio",
+    "hydrogel_B_ratio_mask_norm",
+    "hydrogel_blue_density",
+    "hydrogel_blue_density_mask_norm",
+    "hydrogel_referenced_release_score",
+    "liquid_B_ratio",
+    "liquid_B_ratio_mask_norm",
+    "liquid_LAB_A_mean",
+    "liquid_LAB_B_mean",
+    "liquid_LAB_L_mean",
+    "liquid_blue_area_fraction",
+    "liquid_blue_area_fraction_mask_norm",
+    "liquid_blue_fraction",
+    "liquid_blue_fraction_mask_norm",
+    "liquid_blue_p50",
+    "liquid_blue_p50_mask_norm",
+    "liquid_blue_p75",
+    "liquid_blue_p75_mask_norm",
+    "liquid_blue_p90",
+    "liquid_blue_p90_mask_norm",
+    "liquid_deltaE_vs_NTC",
+    "liquid_deltaE_vs_NTC_mask_norm",
+    "liquid_only_composite_score",
+    "log_release_retention_ratio",
+    "log_release_retention_ratio_mask_norm",
+    "mask_valid_blue_area_fraction",
+    "release_retention_ratio",
+    "release_retention_ratio_mask_norm",
+    "valid_liquid_blue_density",
+    "valid_liquid_blue_density_mask_norm"
+  ],
+  "feature_medians": {
+    "area_matched_liquid_B_ratio": 0.37161248825277027,
+    "area_matched_liquid_B_ratio_mask_norm": 0.0360739171778518,
+    "area_matched_liquid_blue_density": 37.44798278808594,
+    "area_matched_liquid_blue_density_mask_norm": 33.57889699935913,
+    "area_matched_liquid_hydrogel_blue_ratio": 0.45323255022058895,
+    "area_matched_liquid_hydrogel_blue_ratio_mask_norm": 0.4206543881888529,
+    "area_matched_liquid_minus_hydrogel_B_ratio": -0.08210830894213295,
+    "area_matched_liquid_minus_hydrogel_B_ratio_mask_norm": 0.030915077578190397,
+    "combined_liquid_release_score": 11.233290675527567,
+    "deltaE_area_matched_liquid_vs_hydrogel": 60.449867248535156,
+    "deltaE_area_matched_liquid_vs_hydrogel_mask_norm": -34.2947998046875,
+    "hydrogel_B_ratio": 0.4522670001860271,
+    "hydrogel_B_ratio_mask_norm": 0.005184595791684621,
+    "hydrogel_blue_density": 84.04713781877373,
+    "hydrogel_blue_density_mask_norm": 7.838897409863947,
+    "hydrogel_referenced_release_score": 0.7008388117730874,
+    "liquid_B_ratio": 0.3637942683181491,
+    "liquid_B_ratio_mask_norm": 0.027806740658711193,
+    "liquid_LAB_A_mean": 119.05744934082031,
+    "liquid_LAB_B_mean": 118.56301879882812,
+    "liquid_LAB_L_mean": 220.34439086914062,
+    "liquid_blue_area_fraction": 0.08029175868882948,
+    "liquid_blue_area_fraction_mask_norm": 0.005067997669867395,
+    "liquid_blue_fraction": 0.6002392299913388,
+    "liquid_blue_fraction_mask_norm": 0.33967102351913353,
+    "liquid_blue_p50": 30.5,
+    "liquid_blue_p50_mask_norm": 28.0,
+    "liquid_blue_p75": 39.5,
+    "liquid_blue_p75_mask_norm": 35.0,
+    "liquid_blue_p90": 48.0,
+    "liquid_blue_p90_mask_norm": 40.5,
+    "liquid_deltaE_vs_NTC": 20.55666184386599,
+    "liquid_deltaE_vs_NTC_mask_norm": 20.55666184386599,
+    "liquid_only_composite_score": 21.64811027046149,
+    "log_release_retention_ratio": -0.46015327471257217,
+    "log_release_retention_ratio_mask_norm": 0.840434224889866,
+    "mask_valid_blue_area_fraction": 0.08029175868882948,
+    "release_retention_ratio": 0.34661449886610113,
+    "release_retention_ratio_mask_norm": 0.30329993782175646,
+    "valid_liquid_blue_density": 29.525056289174223,
+    "valid_liquid_blue_density_mask_norm": 26.179078901474135
+  },
+  "feature_set_name": "mask_based_all_eligible_numeric_features",
+  "hydrogel_referenced_release_score_threshold": {
+    "positive_direction": "score >= threshold",
+    "score_column": "hydrogel_referenced_release_score",
+    "threshold": 0.08687272672325719
+  },
+  "liquid_only_composite_score_threshold": {
+    "positive_direction": "score >= threshold",
+    "score_column": "liquid_only_composite_score",
+    "threshold": 11.25778297632533
+  },
+  "lower_probability_threshold": 0.4,
+  "mask_based_release_threshold": {
+    "positive_direction": "score >= threshold",
+    "score_column": "mask_based_release_score",
+    "threshold": 0.29770775667306393
+  },
+  "model_type": "feature-based ML",
+  "threshold_model": {
+    "positive_direction": "score >= threshold",
+    "score_column": "combined_liquid_release_score",
+    "threshold": 4.4585979627974535
+  },
+  "trained_model_methods": [
+    "logistic_regression"
+  ],
+  "upper_probability_threshold": 0.6,
+  "version": 1,
+  "workflow_type": "mask_based"
+}

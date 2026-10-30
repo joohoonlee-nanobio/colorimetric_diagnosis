@@ -38,3 +38,7 @@ outputs/metadata/*
 
 outputs/color_spaces/*
 !outputs/color_spaces/.gitkeep
+
+# Internal analyses, clinical comparisons, workbooks, and temporary validation runs.
+# Previously tracked placeholder files remain tracked.
+/outputs/

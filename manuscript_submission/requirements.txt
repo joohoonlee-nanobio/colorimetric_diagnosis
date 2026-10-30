@@ -1,0 +1,2 @@
+# Install the direct dependency versions used to verify this submission snapshot.
+-r requirements-tested.txt

@@ -1,0 +1,23 @@
+.venv/
+__pycache__/
+*.pyc
+project_data/
+outputs/
+*.log
+dist/
+
+# Manuscript edits and private evidence are not software-release artifacts.
+author_review/
+
+# Local development utilities and internal audit evidence are outside the
+# reviewed inference-only public allowlist.
+docs/source_snapshot.json
+docs/PUBLICATION_READINESS_AUDIT_2026-09-28.md
+docs/REFACTOR_NOTES.md
+scripts/
+src/training.py
+src/evaluation.py
+src/plotting.py
+tests/test_analysis.py
+tools/export_pretrained_models.py
+tools/verify_against_original.py

@@ -2,6 +2,24 @@
 
 Repository: `colorimetric_diagnosis`
 
+## Frozen LR inference release 2026.10.30
+
+The public inference application is in [manuscript_submission](manuscript_submission/README.md).
+Launch that application to use the original frozen 41-feature LR model with
+historical same-strip NTC centering. The 17 centered components and three
+historical composites are recomputed for each inference; positive controls are
+optional analytical references and do not scale LR inputs. The fitted scaler,
+coefficients, feature order and 0.40/0.60 interpretation bounds are unchanged.
+All 225 historical reaction predictions and all 75 specimen classifications were
+reproduced to floating-point precision. This is retrospective reproducibility,
+not independent clinical validation. No clinical records or study images are
+included. The segmentation artifact uses Git LFS; run `git lfs install` before
+cloning and `git lfs pull` after cloning.
+
+The root application and development workflow described below are separate from
+this frozen inference package. Model development is not part of the public
+inference workflow.
+
 This Streamlit app analyzes colorimetric microtube-strip images from a Cas12a hydrogel/dye-release assay. The main workflow is now mask-based tube/hydrogel/liquid segmentation followed by interpretable feature extraction and feature-based ML. It is not a CNN diagnostic classifier.
 
 ## What This App Does
